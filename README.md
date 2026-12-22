@@ -2,29 +2,26 @@
 
 Un lien de post partagé, un fichier dans le dossier « Memes » du NAS.
 
-Le moteur est **gallery-dl**. Ce dépôt contient le service d'entrée, l'abonné ntfy et les manifestes k3s. Il s'agit d'un projet autonome sous `atostivint`.
+Le moteur est **gallery-dl** (et **yt-dlp** pour X/Twitter). Ce dépôt est la **source canonique du code de production** de MemDL : service HTTP d'entrée, pont ntfy, image Docker et tests.
 
-## État au 21 novembre 2026
+## Source canonique et déploiement
 
-- Code préparé localement, **pas encore poussé** sur GitHub.
-- Pas déployé : la branche d'origine n'est pas mergée sur `master`.
-- **Support X/Twitter validé le 21 novembre 2026** sur trois posts publics réels. `gallery-dl` récupère les images. Un échec ponctuel sur un autre post venait du guest token, pas d'une interdiction liée à l'IP. Pour les vidéos et les GIFs, le service utilise `yt-dlp`.
+- **Ce dépôt** contient le code de production : `memedl.py`, `memedl-ntfy.py`, `Dockerfile`, les tests `test_memedl_*.py` et `test_direct_media.py`.
+- **Le déploiement Kubernetes vit dans `atostivint/rouedad-infra`** : `kubernetes/k3s/apps/memes/` (Deployment, Service, Ingress, PVC, ExternalSecrets) et `.github/workflows/build-memes.yml`.
+- `rouedad-infra` référence ce dépôt comme **sous-module** à `kubernetes/k3s/apps/memes/image`. Le workflow `build-memes.yml` construit l'image `ghcr.io/atostivint/memedl` depuis ce sous-module et pousse `latest`, le tag `IMAGE_TAG` et le SHA du commit d'infra.
+- Le sync `orchestration/scripts/sync-rouedad.mjs` avance le sous-module dans `rouedad-infra` dès que `main` de ce dépôt a de nouveaux commits, et met à jour `IMAGE_TAG` ainsi que les tags d'image dans `deployment.yaml`. Un merge sur `rouedad-infra@master` déclenche l'apply CI.
 
 ## Composants
 
-- `memedl.py` — service HTTP (stdlib uniquement) : `POST /hook` accepte du texte brut, `{"url": "..."}` ou un formulaire `url=...`. File d'attente sériale, renommage atomique depuis un dossier temporaire, galerie HTML, `GET /f/<nom>`, `GET /healthz`. Authentification par `?token=` ou en-tête `X-Token`.
+- `memedl.py` — service HTTP (stdlib uniquement) : `POST /hook` accepte du texte brut, `{"url": "..."}` ou un formulaire `url=...`. File d'attente sériale, renommage atomique depuis un dossier temporaire, galerie HTML, `GET /f/<nom>`, `GET /healthz`. Authentification par `?token=` ou en-tête `X-Token`. Renommage OCR local (tesseract) puis vision via la passerelle BC-250 si le modèle est annoncé.
 - `memedl-ntfy.py` — abonné au flux ntfy : reprise au dernier identifiant de message traité, extraction de la première URL, envoi vers `/hook`.
-- `Dockerfile`, `deployment.yaml`, `service.yaml`, `ingress.yaml`, `pvc.yaml`, `kustomization.yaml` — déploiement k3s, volume NAS, Ingress Traefik sur un hôte interne.
+- `Dockerfile` — image Python 3.12 avec `gallery-dl`, `yt-dlp`, `ffmpeg`, `tesseract` (fra/eng), `Pillow` et `curl`.
 
 ## Formats pris en charge
 
-Trois cas validés le 21 novembre 2026 sur des posts publics réels :
-
-- **Photos** — `gallery-dl` récupère l'original. Vérifié : JPEG 1254 × 1674.
-- **Vidéos avec son** — `yt-dlp -f "bv*+ba/b"` demande la meilleure vidéo et le meilleur audio, puis fusionne. Vérifié : H.264 394 × 360 + AAC.
-- **GIFs** — X sert un MP4 muet. Le service détecte l'absence de piste audio avec `ffprobe`, puis convertit en vrai `.gif` avec `ffmpeg` (15 images/s, 480 px de large maximum). Vérifié : GIF89a 252 × 450. Si `ffmpeg` échoue, le MP4 d'origine est conservé.
-
-`yt-dlp` est aussi utilisé en premier sur les URLs X. S'il ne trouve rien, le service retombe sur `gallery-dl` pour les posts image seule.
+- **Photos** : `gallery-dl` récupère l'original.
+- **Vidéos avec son** : `yt-dlp -f "bv*+ba/b"` puis fusion.
+- **GIFs** : détection de l'absence de piste audio avec `ffprobe`, conversion en vrai `.gif` avec `ffmpeg` (15 images/s, 480 px de large maximum).
 
 ## Configuration
 
@@ -35,11 +32,22 @@ Variables lues par `memedl.py` :
 - `MEMEDL_BIND` — défaut `127.0.0.1`
 - `MEMEDL_TOKEN` — généré et affiché au démarrage s'il est absent
 - `MEMEDL_COOKIES` — fichier `cookies.txt` au format Netscape
+- `MEMEDL_GATEWAY`, `MEMEDL_GATEWAY_API_KEY`, `MEMEDL_VL_MODEL` — renommage vision via la passerelle BC-250 (optionnel)
+- `MEMEDL_WEBP_TO` — conversion WebP (`jpg`, `png` ou vide)
+- `MEMEDL_RENAME_POLL`, `MEMEDL_RENAME_BATCH` — passe de renommage automatique
 
-Le service transmet `MEMEDL_COOKIES` aux URLs `instagram.com` et `x.com` / `twitter.com` quand le fichier existe. Aucun cookie n'était nécessaire pour les trois posts publics testés.
+Variables lues par `memedl-ntfy.py` : `NT_MEMEDL_TOPIC`, `NT_MEMEDL_BASE`, `NT_MEMEDL_HOOK`, `NT_MEMEDL_TOKEN_FILE`, `NT_MEMEDL_HOOK_TOKEN_FILE`, `NT_MEMEDL_SINCE_FILE`, `NT_MEMEDL_PUBLISH_TOKEN_FILE`, `NT_MEMEDL_FIRST_LOOKBACK`.
+
+## Tests
+
+```bash
+python -m unittest discover -s . -p "test_memedl_*.py" -v
+python test_direct_media.py
+```
 
 ## Sécurité
 
 - Le token dans l'URL est l'authentification : ne pas partager le lien de la galerie.
 - Lier `127.0.0.1` et laisser le reverse proxy qui termine TLS exposer le service.
-- Ne jamais committer de cookies ni de token dans ce dépôt.
+- Ne jamais committer de cookies, token ou secret dans ce dépôt.
+- Les valeurs par défaut de ce dépôt public sont génériques ; le déploiement de production fournit les URLs réelles par variables d'environnement.

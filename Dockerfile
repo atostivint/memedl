@@ -9,10 +9,13 @@ ARG YTDLP_VERSION=2026.10.26
 
 # ffmpeg : vidéo+audio séparés, conversion des MP4 muets de X en vrai .gif.
 # curl : sonde de santé du conteneur.
+# tesseract : OCR local, premier juge pour le renommage des mèmes (gratuit).
+# Pillow : pré-traitement des images avant la passe vision sur la BC-250.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates \
+      tesseract-ocr tesseract-ocr-fra tesseract-ocr-eng \
  && rm -rf /var/lib/apt/lists/* \
- && pip install --no-cache-dir "gallery-dl==${GALLERY_DL_VERSION}" "yt-dlp==${YTDLP_VERSION}" \
+ && pip install --no-cache-dir "gallery-dl==${GALLERY_DL_VERSION}" "yt-dlp==${YTDLP_VERSION}" Pillow \
  && useradd --uid 1000 --create-home --shell /usr/sbin/nologin memedl
 
 WORKDIR /app
