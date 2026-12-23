@@ -564,6 +564,17 @@ def gallery_fetch(url: str, tmp: Path, photos_only: bool = False):
     return res, got
 
 
+# yt-dlp sur un tweet photo seule : sortie non nulle et ce message, attendu.
+# Ce n'est pas un échec (gallery-dl fournit les photos) : pas de ligne FAIL.
+YTDLP_NO_VIDEO = re.compile(
+    r"No video could be found in this tweet|Media #\d+ is not a video",
+    re.IGNORECASE)
+
+
+def ytdlp_no_video(res) -> bool:
+    return bool(res is not None and YTDLP_NO_VIDEO.search(res.stderr or ""))
+
+
 def fetch_x(url: str, tmp: Path):
     """X : un tweet porte une image, une vidéo, ou une galerie mixte (les deux).
 
@@ -598,8 +609,9 @@ def fetch_x(url: str, tmp: Path):
             else:
                 log(f"YTDLP empty {url}")
         elif res is not None:
-            log(f"YTDLP FAIL {url} {res.stderr.strip()[-300:]}")
-            res_fail = res
+            if not ytdlp_no_video(res):
+                log(f"YTDLP FAIL {url} {res.stderr.strip()[-300:]}")
+                res_fail = res
     photos = tmp / "photos"
     photos.mkdir(parents=True, exist_ok=True)
     res_gallery, images = gallery_fetch(url, photos, photos_only=True)

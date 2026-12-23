@@ -37,7 +37,7 @@ class FetchXTest(unittest.TestCase):
         self.addCleanup(self.tmpdir.cleanup)
 
     def _fake_run(self, ytdlp_files=(), gallery_files=(), ytdlp_rc=0,
-                  ytdlp_err="", gallery_rc=0):
+                  ytdlp_err="", gallery_rc=0, gallery_err=""):
         calls = []
 
         def run(cmd, **kwargs):
@@ -51,10 +51,17 @@ class FetchXTest(unittest.TestCase):
                 dest.mkdir(parents=True, exist_ok=True)
                 for name in gallery_files:
                     (dest / name).write_bytes(b"photo")
-                return FakeCompleted(gallery_rc)
+                return FakeCompleted(gallery_rc, gallery_err)
             raise AssertionError(f"commande inattendue: {cmd}")
 
         return calls, run
+
+    def _capture_logs(self):
+        lines = []
+        patcher = patch.object(memedl, "log", lines.append)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return lines
 
     def test_galerie_mixte_fusionne_video_et_photos(self):
         calls, run = self._fake_run(ytdlp_files=["x.mp4"],
@@ -119,6 +126,51 @@ class FetchXTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0)
         self.assertEqual([p.name for p in got], ["p1.jpg"])
         self.assertNotIn("extractor.twitter.videos=false", calls[0])
+
+    def test_tweet_sans_video_n_ecrit_pas_de_ligne_fail(self):
+        lines = self._capture_logs()
+        _, run = self._fake_run(
+            ytdlp_rc=1,
+            ytdlp_err="ERROR: [twitter] 123: No video could be found in this tweet",
+            gallery_files=["p1.jpg", "p2.jpg"])
+        with patch.object(memedl.subprocess, "run", run):
+            res, got = memedl.fetch_x(TWEET, self.tmp)
+        self.assertIsNone(res)
+        self.assertEqual(sorted(p.name for p in got), ["p1.jpg", "p2.jpg"])
+        self.assertFalse([l for l in lines if "FAIL" in l or "No video" in l])
+
+    def test_media_non_video_n_ecrit_pas_de_ligne_fail(self):
+        lines = self._capture_logs()
+        _, run = self._fake_run(
+            ytdlp_rc=1,
+            ytdlp_err="ERROR: [twitter] 123: Media #1 is not a video",
+            gallery_files=["p1.jpg"])
+        with patch.object(memedl.subprocess, "run", run):
+            res, got = memedl.fetch_x(TWEET, self.tmp)
+        self.assertIsNone(res)
+        self.assertEqual([p.name for p in got], ["p1.jpg"])
+        self.assertFalse([l for l in lines if "FAIL" in l])
+
+    def test_sans_video_et_gallery_en_echec_remonte_l_erreur_gallery(self):
+        _, run = self._fake_run(
+            ytdlp_rc=1,
+            ytdlp_err="ERROR: [twitter] 123: No video could be found in this tweet",
+            gallery_rc=1, gallery_err="[twitter][error] Not found")
+        with patch.object(memedl.subprocess, "run", run):
+            res, got = memedl.fetch_x(TWEET, self.tmp)
+        self.assertEqual(got, [])
+        self.assertIsNotNone(res)
+        self.assertIn("Not found", res.stderr)
+        self.assertNotIn("No video", res.stderr)
+
+    def test_vraie_erreur_ytdlp_reste_journalisee_en_fail(self):
+        lines = self._capture_logs()
+        _, run = self._fake_run(
+            ytdlp_rc=1, ytdlp_err="ERROR: [twitter] 123: Protected tweet",
+            gallery_rc=1, gallery_err="[twitter][error] Not found")
+        with patch.object(memedl.subprocess, "run", run):
+            memedl.fetch_x(TWEET, self.tmp)
+        self.assertTrue([l for l in lines if "YTDLP FAIL" in l])
 
 
 if __name__ == "__main__":
