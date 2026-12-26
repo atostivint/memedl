@@ -160,6 +160,29 @@ class CookieSourcesTest(unittest.TestCase):
         )
         self.assertEqual(cookies[0].domain, ".instagram.com")
 
+    def test_doh_url_value_not_treated_as_target_url(self):
+        cookies = parse_curl(
+            "curl 'https://www.instagram.com/' "
+            "--doh-url 'https://dns.google/dns-query' "
+            "-H 'cookie: a=b'"
+        )
+        self.assertEqual(cookies[0].domain, ".instagram.com")
+
+    def test_argument_taking_long_options_do_not_become_urls(self):
+        options = (
+            "--doh-url", "--continue-at", "--hsts", "--alt-svc",
+            "--etag-save", "--etag-compare", "--proxy-cacert", "--proxy-cert",
+            "--proxy-key", "--proxy-capath", "--tlsuser", "--tlspassword",
+            "--tlsauthtype", "--proxy-tlsuser", "--proxy-tlspassword",
+        )
+        for option in options:
+            with self.subTest(option=option):
+                cookies = parse_curl(
+                    f"curl 'https://www.instagram.com/' {option} "
+                    "'https://example.invalid/value' -H 'cookie: a=b'"
+                )
+                self.assertEqual(cookies[0].domain, ".instagram.com")
+
     def test_user_agent_captured(self):
         parsed = parse_curl_command(
             "curl 'https://www.instagram.com/' -A 'FakeUA/2.0' -H 'cookie: a=b'"
@@ -218,10 +241,17 @@ class DomainFilteringTest(unittest.TestCase):
         )
         self.assertEqual(cookies[0].domain, ".instagram.com")
 
-    def test_no_url_uses_requested_domain(self):
-        cookies = parse_curl("curl -H 'cookie: a=b'")
+    def test_no_url_rejected_by_default(self):
+        with self.assertRaises(CookieParseError) as ctx:
+            parse_curl("curl -H 'cookie: sessionid=SECRET_VALUE'")
+        self.assertNotIn("SECRET_VALUE", str(ctx.exception))
+
+    def test_no_url_uses_requested_domain_with_opt_in(self):
+        cookies = parse_curl("curl -H 'cookie: a=b'", allow_missing_url=True)
         self.assertEqual(cookies[0].domain, ".instagram.com")
-        cookies = parse_curl("curl -H 'cookie: a=b'", domains=".reddit.com")
+        cookies = parse_curl(
+            "curl -H 'cookie: a=b'", domains=".reddit.com", allow_missing_url=True
+        )
         self.assertEqual(cookies[0].domain, ".reddit.com")
 
     def test_url_option_is_checked(self):
@@ -294,6 +324,31 @@ class NetscapeFormatTest(unittest.TestCase):
         self.assertNotIn("bad", str(ctx.exception))
 
 
+class SurrogateTest(unittest.TestCase):
+    def test_ansi_c_escaped_surrogate_rejected(self):
+        text = r"curl 'https://www.instagram.com/' -H $'cookie: sessionid=FAKE\ud800VALUE'"
+        with self.assertRaises(CookieParseError) as ctx:
+            parse_curl(text)
+        self.assertNotIn("FAKE", str(ctx.exception))
+
+    def test_literal_surrogate_in_input_rejected(self):
+        text = "curl 'https://www.instagram.com/' -H 'cookie: sessionid=FAKE\ud800VALUE'"
+        with self.assertRaises(CookieParseError) as ctx:
+            parse_curl(text)
+        self.assertNotIn("FAKE", str(ctx.exception))
+
+    def test_literal_surrogate_in_url_does_not_crash(self):
+        text = "curl 'https://www.instagram.com/\ud800' -H 'cookie: a=b'"
+        cookies = parse_curl(text)
+        self.assertEqual(cookies[0].domain, ".instagram.com")
+
+    def test_to_netscape_rejects_surrogate_value(self):
+        cookie = Cookie(name="a", value="FAKE\ud800VALUE")
+        with self.assertRaises(CookieStoreError) as ctx:
+            to_netscape([cookie])
+        self.assertNotIn("FAKE", str(ctx.exception))
+
+
 class WriteAndErrorsTest(unittest.TestCase):
     def test_write_atomic_and_mode(self):
         with tempfile.TemporaryDirectory() as td:
@@ -314,6 +369,19 @@ class WriteAndErrorsTest(unittest.TestCase):
             self.assertEqual(list(pathlib.Path(td).iterdir()), [dest])
             if os.name == "posix":
                 self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
+
+    def test_write_no_url_requires_opt_in(self):
+        with tempfile.TemporaryDirectory() as td:
+            dest = pathlib.Path(td) / "cookies.txt"
+            dest.write_text("SENTINEL\n", encoding="utf-8")
+            with self.assertRaises(CookieParseError):
+                write_curl_cookies("curl -H 'cookie: a=b'", dest)
+            self.assertEqual(dest.read_text(encoding="utf-8"), "SENTINEL\n")
+            summary = write_curl_cookies(
+                "curl -H 'cookie: a=b'", dest, allow_missing_url=True
+            )
+            self.assertEqual(summary.cookie_count, 1)
+            self.assertIn("\ta\tb", dest.read_text(encoding="utf-8"))
 
     def test_write_replaces_existing_file(self):
         with tempfile.TemporaryDirectory() as td:

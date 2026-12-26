@@ -44,6 +44,17 @@ _ARG_LONG = {
     "--service-name", "--delegation", "--hostpubmd5", "--pubkey", "--crlfile",
     "--engine", "--egd-file", "--random-file", "--key-type", "--pass",
     "--cert-type",
+    "--doh-url", "--continue-at", "--hsts", "--alt-svc", "--etag-save",
+    "--etag-compare", "--proxy-cacert", "--proxy-cert", "--proxy-key",
+    "--proxy-capath", "--tlsuser", "--tlspassword", "--tlsauthtype",
+    "--proxy-tlsuser", "--proxy-tlspassword", "--proxy-tlsauthtype",
+    "--proxy-cert-type", "--proxy-ciphers", "--proxy-crlfile",
+    "--proxy-key-type", "--proxy-pass", "--proxy-pinnedpubkey",
+    "--proxy-service-name", "--proxy-tls13-ciphers", "--dns-interface",
+    "--dns-ipv4-addr", "--dns-ipv6-addr", "--ftp-account",
+    "--ftp-alternative-to-user", "--ftp-method", "--mail-auth",
+    "--pinnedpubkey", "--proto-default", "--request-target",
+    "--tls13-ciphers",
 }
 _ARG_SHORT = set("HbAeXdFuxocmwKTEryzCDUQtP")
 
@@ -416,6 +427,10 @@ def _parse_cookie_pairs(
             raise CookieParseError(
                 f"cookie {_display_name(name)} contains an invalid control character"
             )
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+            raise CookieParseError(
+                f"cookie {_display_name(name)} contains an invalid surrogate"
+            )
         if len(name) > 4096 or len(value) > 65536:
             raise CookieParseError(f"cookie {_display_name(name)} is too large")
         pairs.append((name, value))
@@ -437,18 +452,20 @@ def parse_curl_command(
     *,
     secure: bool | None = None,
     max_cookies: int = MAX_COOKIES,
+    allow_missing_url: bool = False,
 ) -> ParsedCurl:
     """Parse a curl command and return cookies plus safe metadata.
 
     `domains` may be a single domain or an iterable; leading dots and URL
     forms are accepted.  Target URLs must match one of the allowed domains.
-    When no URL is present the first allowed domain is used.
+    When no URL is present, parsing fails unless `allow_missing_url=True`,
+    in which case the first allowed domain is used.
     """
     if not isinstance(text, str):
         raise CookieParseError("curl input must be a string")
     if max_cookies <= 0:
         raise ValueError("max_cookies must be positive")
-    if len(text.encode("utf-8")) > MAX_INPUT_BYTES:
+    if len(text.encode("utf-8", "surrogatepass")) > MAX_INPUT_BYTES:
         raise CookieInputTooLarge(f"curl input exceeds {MAX_INPUT_BYTES} bytes")
 
     allowed = _normalize_domains(domains)
@@ -580,6 +597,12 @@ def parse_curl_command(
             )
         matched_bases.append(match)
 
+    if not urls and not allow_missing_url:
+        raise CookieParseError(
+            "curl command has no target URL; pass allow_missing_url=True "
+            "to bind cookies to the requested domain"
+        )
+
     if not cookie_strings:
         raise NoCookiesFound(
             "no Cookie header or -b/--cookie option found in curl command"
@@ -633,10 +656,18 @@ def parse_curl(
     *,
     secure: bool | None = None,
     max_cookies: int = MAX_COOKIES,
+    allow_missing_url: bool = False,
 ) -> list[Cookie]:
-    """Parse a curl command and return the usable cookies."""
+    """Parse a curl command and return the usable cookies.
+
+    URL-less commands are rejected unless `allow_missing_url=True`.
+    """
     return parse_curl_command(
-        text, domains=domains, secure=secure, max_cookies=max_cookies
+        text,
+        domains=domains,
+        secure=secure,
+        max_cookies=max_cookies,
+        allow_missing_url=allow_missing_url,
     ).cookies
 
 
@@ -645,7 +676,9 @@ def _validate_cookie_for_output(cookie: Cookie) -> None:
         raise TypeError("cookies must be Cookie instances")
     for field_name in ("domain", "path", "name", "value"):
         value = getattr(cookie, field_name)
-        if not isinstance(value, str) or any(ch in value for ch in "\t\r\n\0"):
+        if not isinstance(value, str) or any(
+            ch in "\t\r\n\0" or 0xD800 <= ord(ch) <= 0xDFFF for ch in value
+        ):
             raise CookieStoreError(
                 f"cookie {_display_name(cookie.name)} has an invalid "
                 f"{field_name} for Netscape output"
@@ -685,16 +718,22 @@ def write_curl_cookies(
     *,
     secure: bool | None = None,
     max_cookies: int = MAX_COOKIES,
+    allow_missing_url: bool = False,
 ) -> WriteSummary:
     """Parse a curl command and atomically write a Netscape cookies.txt.
 
     Parsing and validation happen before any filesystem change, so an invalid
-    command never overwrites an existing destination.  The temp file is created
-    in the destination directory and moved with os.replace(); mode 0600 is set
+    command never overwrites an existing destination.  URL-less commands are
+    rejected unless `allow_missing_url=True`.  The temp file is created in the
+    destination directory and moved with os.replace(); mode 0600 is set
     best-effort (POSIX; ignored if the platform refuses).
     """
     parsed = parse_curl_command(
-        text, domains=domains, secure=secure, max_cookies=max_cookies
+        text,
+        domains=domains,
+        secure=secure,
+        max_cookies=max_cookies,
+        allow_missing_url=allow_missing_url,
     )
     if not parsed.cookies:
         raise NoCookiesFound("no usable cookie found in curl command")
