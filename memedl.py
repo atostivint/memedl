@@ -204,7 +204,11 @@ def send_alert(text: str, force: bool = False) -> bool:
     with ALERT_LOCK:
         if not force and now - LAST_ALERT_AT < ALERT_COOLDOWN:
             return False
-        LAST_ALERT_AT = now
+        # Une alerte forcee (ex. echec Instagram) ne doit pas repousser le
+        # cooldown des alertes ordinaires (renommage) : seul un envoi non
+        # force met a jour LAST_ALERT_AT.
+        if not force:
+            LAST_ALERT_AT = now
     try:
         token = Path(NTFY_TOKEN_FILE).read_text().strip()
         if not token:
@@ -458,9 +462,31 @@ def is_instagram(url: str) -> bool:
 ALERT_REASON_MAX = 160
 
 
+ALERT_SECRET_RE = re.compile(
+    r"(?i)\b[a-z0-9_-]*(?:token|sessionid|session_id|password|passwd|secret|"
+    r"api_key|apikey|cookie|authorization)\s*[:=]\s*[^\s,;&]+")
+ALERT_HEADER_RE = re.compile(
+    r"(?i)\b(?:set-cookie|cookie|authorization)\s*:[^\n]*")
+ALERT_BEARER_RE = re.compile(r"(?i)\bbearer\s+\S+")
+ALERT_SCHEME_URL_RE = re.compile(r"(?i)\bhttps?:(?://)?\S*")
+ALERT_WWW_RE = re.compile(r"(?i)\bwww\.\S+")
+ALERT_BARE_DOMAIN_RE = re.compile(
+    r"(?i)\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?")
+
+
 def sanitize_alert_reason(reason: str, max_len: int = ALERT_REASON_MAX) -> str:
-    """Nettoie une raison d'echec pour ntfy : sans URL ni saut de ligne."""
-    text = re.sub(r"https?://\S+", "", reason or "")
+    """Nettoie une raison d'echec pour ntfy : sans URL, secret ni saut de ligne."""
+    text = reason or ""
+    # En-tetes sensibles : toute la ligne (cookie, authorization).
+    text = ALERT_HEADER_RE.sub("", text)
+    text = ALERT_BEARER_RE.sub("Bearer [redacted]", text)
+    # Fragments token=..., sessionid=..., password=... : valeur retiree.
+    text = ALERT_SECRET_RE.sub("[redacted]", text)
+    # URLs avec schema (majuscules compris, schema seul ou tronque).
+    text = ALERT_SCHEME_URL_RE.sub("", text)
+    # URLs sans schema : www.xxx... puis domaine nu eventuellement suivi d'un chemin.
+    text = ALERT_WWW_RE.sub("", text)
+    text = ALERT_BARE_DOMAIN_RE.sub("", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:max_len].rstrip()
 

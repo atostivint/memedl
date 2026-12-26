@@ -79,6 +79,45 @@ class IngestAlertTest(unittest.TestCase):
         long = "a" * 500
         self.assertEqual(len(memedl.sanitize_alert_reason(long)), 160)
 
+    def test_sanitize_keeps_normal_reason_readable(self):
+        self.assertEqual(memedl.sanitize_alert_reason("HTTP redirect to home page"),
+                         "HTTP redirect to home page")
+
+    def test_sanitize_upper_schemeless_and_truncated_urls(self):
+        cases = [
+            ("HTTPS://WWW.INSTAGRAM.COM/p/x failed", "failed"),
+            ("login failed www.instagram.com/p/x", "login failed"),
+            ("see instagram.com/p/x now", "see now"),
+            ("lone https:// here", "lone here"),
+            ("https://", ""),
+            ("truncated https://", "truncated"),
+            ("mixed HTTP://example.test/a HTTP://example.test/b", "mixed"),
+        ]
+        for raw, expected in cases:
+            clean = memedl.sanitize_alert_reason(raw)
+            self.assertEqual(clean, expected, raw)
+            for bad in ("http", "www.", "instagram.com"):
+                self.assertNotIn(bad, clean.lower(), raw)
+
+    def test_sanitize_redacts_cookie_and_token_values(self):
+        clean = memedl.sanitize_alert_reason(
+            "Cookie: sessionid=abc123; csrftoken=zzz999\nHTTP redirect to home page")
+        self.assertEqual(clean, "HTTP redirect to home page")
+        self.assertNotIn("abc123", clean)
+        self.assertNotIn("zzz999", clean)
+
+        clean = memedl.sanitize_alert_reason("Authorization: Bearer topsecret")
+        self.assertEqual(clean, "")
+        self.assertNotIn("topsecret", clean)
+
+        clean = memedl.sanitize_alert_reason(
+            "failed token=tok123 sessionid=sid456 password=pw789 "
+            "csrfmiddlewaretoken=csrf000 TOKEN=UP999")
+        for secret in ("tok123", "sid456", "pw789", "csrf000", "UP999"):
+            self.assertNotIn(secret, clean)
+        self.assertTrue(clean.startswith("failed "))
+        self.assertIn("[redacted]", clean)
+
     def test_standard_fail_alerts_once_with_force(self):
         url = "https://www.instagram.com/p/ABC123/"
         stderr = ("ERROR: HTTP redirect to home page (https://www.instagram.com/)\n"
@@ -190,6 +229,60 @@ class IngestAlertTest(unittest.TestCase):
         with patch.object(memedl, "send_alert", return_value=True) as alert:
             self.assertTrue(memedl.notify_instagram_failure("https://www.instagram.com/p/x/"))
         alert.assert_called_once_with("MemeDL: echec telechargement Instagram", force=True)
+
+    def configure_ntfy(self):
+        tmp = tempfile.TemporaryDirectory(prefix="memedl-ig-token-")
+        self.addCleanup(tmp.cleanup)
+        token = Path(tmp.name) / "ntfy.token"
+        token.write_text("jeton-test\n")
+        saved = (memedl.NTFY_URL, memedl.NTFY_TOPIC, memedl.NTFY_TOKEN_FILE,
+                 memedl.LAST_ALERT_AT)
+        for attr, value in zip(("NTFY_URL", "NTFY_TOPIC", "NTFY_TOKEN_FILE",
+                                "LAST_ALERT_AT"), saved):
+            self.addCleanup(setattr, memedl, attr, value)
+        memedl.NTFY_URL = "https://ntfy.example"
+        memedl.NTFY_TOPIC = "memes"
+        memedl.NTFY_TOKEN_FILE = str(token)
+        memedl.LAST_ALERT_AT = 0.0
+
+    def test_forced_alerts_each_deliver_and_do_not_advance_cooldown(self):
+        self.configure_ntfy()
+        captured = []
+
+        def fake_urlopen(req, timeout=0):
+            captured.append(req.data.decode())
+            return FakeResp()
+
+        with patch.object(memedl.urllib.request, "urlopen", fake_urlopen):
+            self.assertTrue(memedl.send_alert("MemeDL: force 1", force=True))
+            self.assertEqual(memedl.LAST_ALERT_AT, 0.0)
+            self.assertTrue(memedl.send_alert("MemeDL: force 2", force=True))
+            self.assertEqual(memedl.LAST_ALERT_AT, 0.0)
+        self.assertEqual(len(captured), 2)
+
+    def test_forced_instagram_alert_does_not_suppress_renamer_alert(self):
+        self.configure_ntfy()
+        captured = []
+
+        def fake_urlopen(req, timeout=0):
+            captured.append(req.data.decode())
+            return FakeResp()
+
+        url = "https://www.instagram.com/p/FAIL/"
+        res = memedl._FetchResult(1, "ERROR: HTTP redirect to home page")
+        with patch.object(memedl, "gallery_fetch", return_value=(res, [])), \
+                patch.object(memedl.urllib.request, "urlopen", fake_urlopen):
+            self.run_one_job(url)
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(memedl.LAST_ALERT_AT, 0.0)
+            # Alerte renamer ordinaire juste apres : ne doit pas etre bloquee.
+            self.assertTrue(memedl.send_alert("MemeDL: renommage en echec"))
+            self.assertEqual(len(captured), 2)
+            # Le cooldown ordinaire continue de bloquer les repetitions.
+            self.assertFalse(memedl.send_alert("MemeDL: renommage en echec bis"))
+        self.assertEqual(len(captured), 2)
+        self.assertIn("Instagram", captured[0])
+        self.assertEqual(captured[1], "MemeDL: renommage en echec")
 
 
 if __name__ == "__main__":
