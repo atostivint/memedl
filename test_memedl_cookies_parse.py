@@ -168,12 +168,22 @@ class CookieSourcesTest(unittest.TestCase):
         )
         self.assertEqual(cookies[0].domain, ".instagram.com")
 
+    def test_proxy1_0_value_not_treated_as_target_url(self):
+        cookies = parse_curl(
+            "curl 'https://www.instagram.com/' "
+            "--proxy1.0 http://proxy.corp.example:8080 "
+            "-H 'cookie: a=b'"
+        )
+        self.assertEqual(cookies[0].domain, ".instagram.com")
+
     def test_argument_taking_long_options_do_not_become_urls(self):
         options = (
             "--doh-url", "--continue-at", "--hsts", "--alt-svc",
             "--etag-save", "--etag-compare", "--proxy-cacert", "--proxy-cert",
             "--proxy-key", "--proxy-capath", "--tlsuser", "--tlspassword",
             "--tlsauthtype", "--proxy-tlsuser", "--proxy-tlspassword",
+            "--proxy1.0", "--trace-config", "--hostpubsha256",
+            "--socks5-gssapi-service", "--vlan-priority", "--ip-tos",
         )
         for option in options:
             with self.subTest(option=option):

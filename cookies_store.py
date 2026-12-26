@@ -54,7 +54,8 @@ _ARG_LONG = {
     "--dns-ipv4-addr", "--dns-ipv6-addr", "--ftp-account",
     "--ftp-alternative-to-user", "--ftp-method", "--mail-auth",
     "--pinnedpubkey", "--proto-default", "--request-target",
-    "--tls13-ciphers",
+    "--tls13-ciphers", "--proxy1.0", "--trace-config", "--hostpubsha256",
+    "--socks5-gssapi-service", "--vlan-priority", "--ip-tos",
 }
 _ARG_SHORT = set("HbAeXdFuxocmwKTEryzCDUQtP")
 
