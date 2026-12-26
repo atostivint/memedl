@@ -449,6 +449,36 @@ def is_x(url: str) -> bool:
     return (urlparse(url).hostname or "").lower() in X_HOSTS
 
 
+def is_instagram(url: str) -> bool:
+    """Vrai si l'URL pointe sur instagram.com ou l'un de ses sous-domaines."""
+    host = (urlparse(url).hostname or "").lower()
+    return host == "instagram.com" or host.endswith(".instagram.com")
+
+
+ALERT_REASON_MAX = 160
+
+
+def sanitize_alert_reason(reason: str, max_len: int = ALERT_REASON_MAX) -> str:
+    """Nettoie une raison d'echec pour ntfy : sans URL ni saut de ligne."""
+    text = re.sub(r"https?://\S+", "", reason or "")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:max_len].rstrip()
+
+
+def notify_instagram_failure(reason: str = "") -> bool:
+    """Alerte ntfy immediate (sans cooldown) apres un echec Instagram."""
+    clean = sanitize_alert_reason(reason)
+    if clean:
+        text = f"MemeDL: echec telechargement Instagram ({clean})"
+    else:
+        text = "MemeDL: echec telechargement Instagram"
+    try:
+        return send_alert(text, force=True)
+    except Exception as exc:  # noqa: BLE001 - une alerte ne casse pas le worker
+        log(f"alerte ntfy FAIL: {exc}")
+        return False
+
+
 def has_audio(path: Path) -> bool:
     """Vrai si le fichier a un flux audio. En cas de doute, on ne convertit pas."""
     try:
@@ -952,6 +982,8 @@ def worker() -> None:
                 STATS["fail"] += 1
                 reason = (res.stderr.strip()[-400:] if res is not None else "") or "no media returned"
                 log(f"FAIL {reason}")
+                if is_instagram(url):
+                    notify_instagram_failure(reason)
             else:
                 kept = 0
                 for i, src in enumerate(got, 1):
@@ -971,6 +1003,8 @@ def worker() -> None:
         except subprocess.TimeoutExpired:
             STATS["fail"] += 1
             log("FAIL timeout " + url)
+            if is_instagram(url):
+                notify_instagram_failure("timeout")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
             STATS["running"] = None
