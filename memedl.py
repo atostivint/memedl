@@ -830,6 +830,7 @@ def rename_pending(max_files: int = MAX_RENAME,
         return 0, 0
     log(f"rename: {len(todo)} image(s) a traiter")
     use_vision = vision_available()
+    vision_unavailable = not NO_VISION and not use_vision
     if not use_vision:
         log("rename: passe vision desactivee (modele absent) - OCR seul")
     done = failed = 0
@@ -874,7 +875,11 @@ def rename_pending(max_files: int = MAX_RENAME,
                     # passerelle en panne, modèle absent) : ne pas brûler un
                     # essai « aucun nom exploitable » pour autant. L'image
                     # reste candidate et sera retentée à la passe suivante.
-                    failed += 1
+                    # Modèle absent/passerelle indisponible dès le début du
+                    # lot : le report n'est pas un échec de renommage (pas de
+                    # STATS["rename_failed"] ni d'alerte ntfy).
+                    if not vision_unavailable:
+                        failed += 1
                     log(f"rename REPORTE {path.name}: vision non consultee ({vision_skip})")
                     continue
                 failed += 1
@@ -1131,10 +1136,20 @@ def note_pass_clean() -> None:
     STATS["vision_backoff_s"] = 0
 
 
+_VISION_DEFER_LOGGED = False
+
+
 def rename_if_free() -> None:
     """Passe auto : rien si la carte est occupée, gros lot si elle est libre."""
+    global _VISION_DEFER_LOGGED
     if not pending_files(1):
         return
+    if not NO_VISION and not vision_available():
+        if not _VISION_DEFER_LOGGED:
+            log("renamer: vision indisponible (modele absent ou passerelle en panne) - passe reportee")
+            _VISION_DEFER_LOGGED = True
+        return
+    _VISION_DEFER_LOGGED = False
     free, reason = card_state()
     if not free:
         log(f"renamer: carte indisponible ({reason}) - passe reportee")
