@@ -204,7 +204,11 @@ def send_alert(text: str, force: bool = False) -> bool:
     with ALERT_LOCK:
         if not force and now - LAST_ALERT_AT < ALERT_COOLDOWN:
             return False
-        LAST_ALERT_AT = now
+        # Une alerte forcee (ex. echec Instagram) ne doit pas repousser le
+        # cooldown des alertes ordinaires (renommage) : seul un envoi non
+        # force met a jour LAST_ALERT_AT.
+        if not force:
+            LAST_ALERT_AT = now
     try:
         token = Path(NTFY_TOKEN_FILE).read_text().strip()
         if not token:
@@ -447,6 +451,58 @@ def convert_webp(path: Path) -> Path:
 
 def is_x(url: str) -> bool:
     return (urlparse(url).hostname or "").lower() in X_HOSTS
+
+
+def is_instagram(url: str) -> bool:
+    """Vrai si l'URL pointe sur instagram.com ou l'un de ses sous-domaines."""
+    host = (urlparse(url).hostname or "").lower()
+    return host == "instagram.com" or host.endswith(".instagram.com")
+
+
+ALERT_REASON_MAX = 160
+
+
+ALERT_SECRET_RE = re.compile(
+    r"(?i)\b[a-z0-9_-]*(?:token|sessionid|session_id|password|passwd|secret|"
+    r"api_key|apikey|cookie|authorization)\s*[:=]\s*[^\s,;&]+")
+ALERT_HEADER_RE = re.compile(
+    r"(?i)\b(?:set-cookie|cookie|authorization)\s*:[^\n]*")
+ALERT_BEARER_RE = re.compile(r"(?i)\bbearer\s+\S+")
+ALERT_SCHEME_URL_RE = re.compile(r"(?i)\bhttps?:(?://)?\S*")
+ALERT_WWW_RE = re.compile(r"(?i)\bwww\.\S+")
+ALERT_BARE_DOMAIN_RE = re.compile(
+    r"(?i)\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?")
+
+
+def sanitize_alert_reason(reason: str, max_len: int = ALERT_REASON_MAX) -> str:
+    """Nettoie une raison d'echec pour ntfy : sans URL, secret ni saut de ligne."""
+    text = reason or ""
+    # En-tetes sensibles : toute la ligne (cookie, authorization).
+    text = ALERT_HEADER_RE.sub("", text)
+    text = ALERT_BEARER_RE.sub("Bearer [redacted]", text)
+    # Fragments token=..., sessionid=..., password=... : valeur retiree.
+    text = ALERT_SECRET_RE.sub("[redacted]", text)
+    # URLs avec schema (majuscules compris, schema seul ou tronque).
+    text = ALERT_SCHEME_URL_RE.sub("", text)
+    # URLs sans schema : www.xxx... puis domaine nu eventuellement suivi d'un chemin.
+    text = ALERT_WWW_RE.sub("", text)
+    text = ALERT_BARE_DOMAIN_RE.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:max_len].rstrip()
+
+
+def notify_instagram_failure(reason: str = "") -> bool:
+    """Alerte ntfy immediate (sans cooldown) apres un echec Instagram."""
+    clean = sanitize_alert_reason(reason)
+    if clean:
+        text = f"MemeDL: echec telechargement Instagram ({clean})"
+    else:
+        text = "MemeDL: echec telechargement Instagram"
+    try:
+        return send_alert(text, force=True)
+    except Exception as exc:  # noqa: BLE001 - une alerte ne casse pas le worker
+        log(f"alerte ntfy FAIL: {exc}")
+        return False
 
 
 def has_audio(path: Path) -> bool:
@@ -952,6 +1008,8 @@ def worker() -> None:
                 STATS["fail"] += 1
                 reason = (res.stderr.strip()[-400:] if res is not None else "") or "no media returned"
                 log(f"FAIL {reason}")
+                if is_instagram(url):
+                    notify_instagram_failure(reason)
             else:
                 kept = 0
                 for i, src in enumerate(got, 1):
@@ -971,6 +1029,8 @@ def worker() -> None:
         except subprocess.TimeoutExpired:
             STATS["fail"] += 1
             log("FAIL timeout " + url)
+            if is_instagram(url):
+                notify_instagram_failure("timeout")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
             STATS["running"] = None
