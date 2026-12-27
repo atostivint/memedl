@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """memedl-ntfy — un message ntfy devient un lien téléchargé OU une commande memedl.
 
-Stdlib only, single process. Commandes reconnues sur le topic : /help /status /rename.
+Stdlib only, single process. Commandes reconnues sur le topic : /help /status /rename /dedup-dry /dedup.
 La date d'envoi du lien (event.time, fuseau Europe/Paris) est transmise au hook
 dans X-Sent-At : memedl s'en sert comme préfixe du nom de fichier.
 
@@ -19,6 +19,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -36,7 +37,7 @@ SINCE_FILE = Path(os.environ.get("NT_MEMEDL_SINCE_FILE") or "/state/since")
 FIRST_LOOKBACK = os.environ.get("NT_MEMEDL_FIRST_LOOKBACK", "10m")
 TZ = ZoneInfo("Europe/Paris")
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
-COMMANDS = ("/help", "/status", "/rename")
+COMMANDS = ("/help", "/status", "/rename", "/dedup-dry", "/dedup")
 RETRIES = 0
 
 
@@ -67,11 +68,30 @@ def since() -> str:
 def remember(msg_id: str) -> None:
     if not msg_id:
         return
+    fd = None
+    tmp = None
     try:
         SINCE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        SINCE_FILE.write_text(msg_id + "\n")
+        fd, tmp = tempfile.mkstemp(
+            prefix=SINCE_FILE.name + ".", suffix=".tmp", dir=SINCE_FILE.parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
+            fh.write(msg_id + "\n")
+        os.replace(tmp, SINCE_FILE)
+        tmp = None
     except OSError as exc:
         log(f"state write failed: {exc}")
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def post_hook(text: str, sent_at: str = "") -> str:
@@ -103,7 +123,7 @@ def reply(text: str) -> None:
     req = urllib.request.Request(
         f"{BASE}/{TOPIC}", data=text.encode(), method="POST",
         headers={"Authorization": f"Bearer {token}", "Title": "memes",
-                 "User-Agent": "memedl-ntfy/1.0"})
+                 "Tags": "memedl-bot", "User-Agent": "memedl-ntfy/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             log(f"reply publiee: {resp.status}")
@@ -124,6 +144,15 @@ def event_day(event: dict) -> str:
 
 def handle(event: dict) -> None:
     if event.get("event") != "message":
+        return
+    tags = event.get("tags")
+    if isinstance(tags, str):
+        tags = [tags]
+    elif not isinstance(tags, (list, tuple)):
+        tags = []
+    if "memedl-bot" in tags:
+        return
+    if event.get("title") == "MemeDL" and "warning" in tags:
         return
     text = (event.get("message") or "").strip()
     log(f"msg {event.get('id', '?')} {text[:100]}")
@@ -149,7 +178,7 @@ def handle(event: dict) -> None:
         return
     day = event_day(event)
     for url in found:
-        url = url.rstrip(".,;)")
+        url = url.rstrip(".,;)]}>!\"'")
         result = post_hook(url, day)
         log(f"-> {url} : {result}")
         if not hook_ok(result):
@@ -164,6 +193,7 @@ def handle(event: dict) -> None:
 
 
 def stream() -> None:
+    global RETRIES
     url = f"{BASE}/{TOPIC}/json?since={since()}&poll=0"
     headers = {"User-Agent": "memedl-ntfy/1.0"}
     token = read_secret(TOKEN_FILE)
@@ -180,6 +210,7 @@ def stream() -> None:
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            RETRIES = 0
             if event.get("event") == "open":
                 log("stream open")
             handle(event)

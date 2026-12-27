@@ -1,6 +1,7 @@
 """Tests du pont ntfy -> memedl : le lien X est dans `click`, pas dans `message`."""
 import importlib.util
 import pathlib
+import tempfile
 import unittest
 from unittest import mock
 
@@ -8,6 +9,7 @@ SRC = pathlib.Path(__file__).with_name("memedl-ntfy.py")
 spec = importlib.util.spec_from_file_location("memedl_ntfy", SRC)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+ORIG_REPLY = mod.reply
 
 
 class BridgeTest(unittest.TestCase):
@@ -129,6 +131,124 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse(mod.hook_ok("error <urlopen error>"))
         self.assertFalse(mod.hook_ok("http 503 unavailable"))
         self.assertFalse(mod.hook_ok("no hook token configured"))
+
+    def test_reponse_du_bot_ignoree(self):
+        mod.handle({
+            "event": "message",
+            "id": "bot-status",
+            "title": "memes",
+            "tags": ["memedl-bot"],
+            "message": "/status: 202 running https://example.org/status",
+        })
+        self.assertEqual(self.calls, [])
+
+    def test_alerte_memedl_ignoree(self):
+        mod.handle({
+            "event": "message",
+            "id": "alert",
+            "title": "MemeDL",
+            "tags": ["warning"],
+            "message": "https://example.org/alerte",
+        })
+        self.assertEqual(self.calls, [])
+
+    def test_tags_non_liste_ne_plante_pas(self):
+        mod.handle({
+            "event": "message",
+            "id": "odd-tags",
+            "tags": {"warning": True},
+            "message": "https://example.org/a.jpg",
+        })
+        self.assertEqual(self.calls, [("https://example.org/a.jpg", "")])
+
+    def test_reply_ajoute_le_tag_memedl_bot(self):
+        captured = {}
+
+        class Reponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=0):
+            captured["req"] = req
+            return Reponse()
+
+        with mock.patch.object(mod, "read_secret", lambda path: "jeton"), \
+                mock.patch.object(mod.urllib.request, "urlopen", fake_urlopen):
+            ORIG_REPLY("hello")
+        req = captured["req"]
+        self.assertEqual(req.get_header("Tags"), "memedl-bot")
+        self.assertEqual(req.get_header("Title"), "memes")
+
+    def test_commandes_dedup_relayees_au_hook(self):
+        for command in ("/dedup-dry", "/dedup"):
+            self.calls.clear()
+            mod.handle({
+                "event": "message",
+                "id": "cmd",
+                "message": command,
+            })
+            self.assertEqual(self.calls, [(command, "")])
+
+    def test_reconnect_open_reinitialise_retries(self):
+        lignes = [b'{"id":"open1","event":"open"}']
+
+        class Reponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def __iter__(self):
+                return iter(lignes)
+
+        mod.since = lambda: "10m"
+        mod.RETRIES = 5
+        with mock.patch.object(mod.urllib.request, "urlopen", lambda *a, **k: Reponse()):
+            with mock.patch.object(mod, "remember", lambda *a: None):
+                mod.stream()
+        self.assertEqual(mod.RETRIES, 0)
+
+    def test_remember_est_atomique_sans_fichier_tmp_orphelin(self):
+        ancien = mod.SINCE_FILE
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                mod.SINCE_FILE = pathlib.Path(td) / "state" / "since"
+                mod.remember("msg42")
+                self.assertEqual(mod.SINCE_FILE.read_text(), "msg42\n")
+                parent = mod.SINCE_FILE.parent
+                self.assertEqual(list(parent.iterdir()), [mod.SINCE_FILE])
+
+                mod.SINCE_FILE = pathlib.Path(td) / "echec" / "since"
+                with mock.patch.object(mod.os, "replace", side_effect=OSError("boom")):
+                    mod.remember("msg43")
+                self.assertEqual(list(mod.SINCE_FILE.parent.iterdir()), [])
+        finally:
+            mod.SINCE_FILE = ancien
+
+    def test_url_markdown_nettoyee(self):
+        mod.handle({
+            "event": "message",
+            "id": "md",
+            "message": "[post](https://x.com/u/status/1)",
+        })
+        self.assertEqual(self.calls, [("https://x.com/u/status/1", "")])
+
+    def test_url_delimiteurs_et_query_preserves(self):
+        mod.handle({
+            "event": "message",
+            "id": "punct",
+            "message": "voir https://example.org/a/b/?x=1&y=2! et https://example.org/c}",
+        })
+        self.assertEqual(self.calls, [
+            ("https://example.org/a/b/?x=1&y=2", ""),
+            ("https://example.org/c", ""),
+        ])
 
 
 if __name__ == "__main__":
