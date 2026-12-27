@@ -51,7 +51,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 
 try:
     import cookies_store
@@ -1321,7 +1321,7 @@ __STATE_HTML__
   btn.addEventListener('click', function () {
     btn.disabled = true;
     out.textContent = 'Vérification en cours…';
-    fetch('__TEST_JS_PATH__', {method: 'POST'})
+    fetch('__TEST_JS_PATH__', {method: 'POST', credentials: 'same-origin'})
       .then(function (r) { return r.json(); })
       .then(function (j) {
         out.textContent = (j.ok ? 'OK — ' : 'Échec — ') + (j.message || '');
@@ -1490,17 +1490,35 @@ class H(BaseHTTPRequestHandler):
     server_version = "memedl/1.0"
 
     def _send(self, code: int, body: bytes, ctype="text/plain; charset=utf-8",
-              headers=None) -> None:
+              headers=None, cors: bool = True) -> None:
+        cookies_path = self._is_cookies_path(urlparse(self.path).path)
+        out_headers = dict(headers or {})
+        if cookies_path:
+            # Toute reponse /cookies* : pas de CORS, pas de cache, pas de referer.
+            for name, value in COOKIES_HEADERS.items():
+                out_headers.setdefault(name, value)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        for name, value in (headers or {}).items():
+        if cors and not cookies_path:
+            self.send_header("Access-Control-Allow-Origin", "*")
+        for name, value in out_headers.items():
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
+    @staticmethod
+    def _is_cookies_path(path: str) -> bool:
+        return path in ("/cookies", "/cookies.txt") or path.startswith("/cookies/")
+
     def do_OPTIONS(self) -> None:
+        u = urlparse(self.path)
+        if self._is_cookies_path(u.path):
+            self.send_response(204)
+            for name, value in COOKIES_HEADERS.items():
+                self.send_header(name, value)
+            self.end_headers()
+            return
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "X-Token, Content-Type, X-Sent-At")
@@ -1526,7 +1544,70 @@ class H(BaseHTTPRequestHandler):
         headers = dict(COOKIES_HEADERS)
         if extra:
             headers.update(extra)
-        self._send(code, body, ctype, headers)
+        # Jamais de CORS sur /cookies* : le navigateur ne doit pas pouvoir lire
+        # les noms/domaines/expirations ni le resultat de la sonde depuis un
+        # autre site.
+        self._send(code, body, ctype, headers, cors=False)
+
+    @staticmethod
+    def _parse_url_authority(value: str):
+        try:
+            parts = urlsplit(value)
+        except ValueError:
+            return None
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return None
+        try:
+            port = parts.port
+        except ValueError:
+            return None
+        return parts.hostname.lower(), port
+
+    @staticmethod
+    def _parse_host_header(value: str):
+        if not value:
+            return None
+        try:
+            parts = urlsplit("//" + value)
+        except ValueError:
+            return None
+        if not parts.hostname:
+            return None
+        try:
+            port = parts.port
+        except ValueError:
+            return None
+        return parts.hostname.lower(), port
+
+    def _cookies_same_origin(self) -> bool:
+        """Refuse les POST /cookies cross-origin quand le bypass NO_AUTH agit.
+
+        Un navigateur envoie toujours Sec-Fetch-Site et/ou Origin sur une
+        requete cross-origin; sans ces en-tetes (curl, client Python), la
+        requete reste acceptee. Les requetes authentifiees par token ne
+        passent pas par ce controle.
+        """
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        referer = (self.headers.get("Referer") or "").strip()
+        if not origin and not referer:
+            return True
+        host = self._parse_host_header((self.headers.get("Host") or "").strip())
+        if host is None:
+            return False
+        for raw in (origin, referer):
+            if not raw:
+                continue
+            if raw.lower() == "null":
+                return False
+            parsed = self._parse_url_authority(raw)
+            if parsed is None or parsed[0] != host[0]:
+                return False
+            if parsed[1] is not None and host[1] is not None and parsed[1] != host[1]:
+                return False
+        return True
 
     def _token_query(self) -> str:
         if not self._auth_ok():
@@ -1747,9 +1828,13 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/cookies/test":
             if not self._cookies_auth_ok():
                 return self._send_cookies(403, b"forbidden\n", "text/plain; charset=utf-8")
+            if not self._auth_ok() and not self._cookies_same_origin():
+                return self._send_cookies(403, b"forbidden\n", "text/plain; charset=utf-8")
             return self._handle_cookies_test()
         if u.path == "/cookies":
             if not self._cookies_auth_ok():
+                return self._send_cookies(403, b"forbidden\n", "text/plain; charset=utf-8")
+            if not self._auth_ok() and not self._cookies_same_origin():
                 return self._send_cookies(403, b"forbidden\n", "text/plain; charset=utf-8")
             return self._handle_cookies_save()
         if not self._auth_ok():

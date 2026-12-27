@@ -389,6 +389,139 @@ class CookiesUITest(unittest.TestCase):
         self.assertFalse(status)
         self.assertIn("aucun fichier cookies", message)
 
+    # --- Securite cross-origin avec MEMEDL_COOKIES_NO_AUTH=1 ------------
+
+    def test_no_auth_post_rejects_cross_origin(self):
+        mod.COOKIES_NO_AUTH = True
+        store = self.seed("sentinel-contenu")
+        before = store.read_bytes()
+        bad_headers = (
+            {"Origin": "http://evil.example"},
+            {"Origin": "https://evil.example:444"},
+            {"Origin": "null"},
+            {"Origin": "file:///tmp/attack.html"},
+            {"Referer": "http://evil.example/attack.html"},
+            {"Referer": "null"},
+            {"Sec-Fetch-Site": "cross-site"},
+            {"Sec-Fetch-Site": "same-site"},
+            {"Origin": "http://evil.example", "Sec-Fetch-Site": "cross-site"},
+        )
+        for headers in bad_headers:
+            status, hdrs, _ = self.post_form(VALID_CURL, token=False, headers=headers)
+            self.assertEqual(status, 403, headers)
+            self.assert_cookies_headers(hdrs)
+            self.assertNotIn("access-control-allow-origin", hdrs)
+            self.assertEqual(store.read_bytes(), before, headers)
+        # Mauvais port sur le meme hote -> cross-origin, refuse.
+        status, _, _ = self.post_form(
+            VALID_CURL, token=False,
+            headers={"Origin": f"http://127.0.0.1:{self.port + 1}"})
+        self.assertEqual(status, 403)
+        self.assertEqual(store.read_bytes(), before)
+        # Origine correspondant au Host mais mauvais Referer -> refuse.
+        origin = f"http://127.0.0.1:{self.port}"
+        status, _, _ = self.post_form(
+            VALID_CURL, token=False,
+            headers={"Origin": origin, "Referer": "http://evil.example/x"})
+        self.assertEqual(status, 403)
+        self.assertEqual(store.read_bytes(), before)
+
+        # POST /cookies/test cross-origin : sonde jamais appelee.
+        with mock.patch.object(mod, "probe_instagram_session",
+                               return_value=(True, "ok")) as probe:
+            for headers in (
+                {"Origin": "http://evil.example"},
+                {"Referer": "http://evil.example/x"},
+                {"Sec-Fetch-Site": "cross-site"},
+                {"Sec-Fetch-Site": "same-site"},
+            ):
+                status, hdrs, _ = self.request("POST", "/cookies/test", headers=headers)
+                self.assertEqual(status, 403, headers)
+                self.assert_cookies_headers(hdrs)
+                self.assertNotIn("access-control-allow-origin", hdrs)
+            probe.assert_not_called()
+
+        # Same-origin accepte (Origin/Referer/Sec-Fetch-Site coherents).
+        status, hdrs, _ = self.post_form(
+            VALID_CURL, token=False,
+            headers={"Origin": origin, "Sec-Fetch-Site": "same-origin"})
+        self.assertEqual(status, 200)
+        self.assertNotIn("access-control-allow-origin", hdrs)
+        self.assertTrue(store.is_file())
+        status, _, _ = self.post_form(
+            VALID_CURL, token=False,
+            headers={"Referer": origin + "/cookies"})
+        self.assertEqual(status, 200)
+        status, _, _ = self.post_form(
+            VALID_CURL, token=False,
+            headers={"Sec-Fetch-Site": "none"})
+        self.assertEqual(status, 200)
+        # Host explicite (cas reverse proxy / nom LAN) : meme hote accepte.
+        status, _, _ = self.post_form(
+            VALID_CURL, token=False,
+            headers={"Host": "memes.homelab.lan:8765",
+                     "Origin": "http://memes.homelab.lan:8765",
+                     "Sec-Fetch-Site": "same-origin"})
+        self.assertEqual(status, 200)
+        with mock.patch.object(mod, "probe_instagram_session",
+                               return_value=(True, "session Instagram valide")):
+            status, hdrs, body = self.request(
+                "POST", "/cookies/test",
+                headers={"Origin": origin, "Sec-Fetch-Site": "same-origin"})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["ok"], True)
+            self.assertNotIn("access-control-allow-origin", hdrs)
+        # Sans aucun en-tete navigateur (curl/tests) : reste accepte.
+        status, _, _ = self.post_form(VALID_CURL, token=False)
+        self.assertEqual(status, 200)
+
+    def test_token_authenticated_post_works_with_cross_origin_headers(self):
+        mod.COOKIES_NO_AUTH = True
+        status, _, _ = self.post_form(
+            VALID_CURL, token=True,
+            headers={"Origin": "http://evil.example", "Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(status, 200)
+        self.assertTrue(pathlib.Path(mod.COOKIES_STORE).is_file())
+        with mock.patch.object(mod, "probe_instagram_session",
+                               return_value=(True, "ok")) as probe:
+            status, hdrs, body = self.request(
+                "POST", "/cookies/test?token=" + TOKEN,
+                headers={"Origin": "http://evil.example", "Sec-Fetch-Site": "cross-site"})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["ok"], True)
+            self.assertNotIn("access-control-allow-origin", hdrs)
+            probe.assert_called_once()
+
+    def test_cookies_responses_have_no_cors_wildcard(self):
+        self.seed()
+        mod.COOKIES_NO_AUTH = True
+        checks = [
+            self.request("GET", "/cookies"),
+            self.request("GET", "/cookies?token=" + TOKEN),
+            self.request("GET", "/cookies/download"),
+            self.request("GET", "/cookies/download?token=" + TOKEN),
+            self.request("GET", "/cookies.txt?token=" + TOKEN),
+            self.request("GET", "/cookies/inconnu?token=" + TOKEN),
+            self.request("OPTIONS", "/cookies"),
+            self.request("POST", "/cookies", body=b"",
+                         headers={"Content-Type": "application/x-www-form-urlencoded"}),
+            self.post_form("pas un curl", token=True),
+            self.oversized_header_request(
+                "/cookies", mod.MAX_COOKIES_POST + 1,
+                {"Content-Type": "application/x-www-form-urlencoded"}),
+        ]
+        with mock.patch.object(mod, "probe_instagram_session", return_value=(True, "ok")):
+            checks.append(self.request("POST", "/cookies/test"))
+            checks.append(self.request("POST", "/cookies/test",
+                                       headers={"Origin": "http://evil.example"}))
+        for index, (status, hdrs, _) in enumerate(checks):
+            self.assertNotIn("access-control-allow-origin", hdrs, index)
+            self.assert_cookies_headers(hdrs)
+        # Les autres routes gardent leur CORS d'origine.
+        status, hdrs, _ = self.request("GET", "/healthz")
+        self.assertEqual(status, 200)
+        self.assertEqual(hdrs.get("access-control-allow-origin"), "*")
+
     # --- Dockerfile ------------------------------------------------------
 
     def test_dockerfile_copies_cookies_store(self):
