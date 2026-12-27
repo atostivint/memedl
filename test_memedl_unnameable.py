@@ -111,7 +111,7 @@ class UnnameableSkipTest(unittest.TestCase):
                  patch.object(memedl, "vision_available", return_value=False), \
                  patch.object(memedl, "vision_slug") as vision, \
                  patch.object(memedl, "log", lambda *a: None):
-                self.assertEqual(memedl.rename_pending(max_files=25), (0, 1))
+                self.assertEqual(memedl.rename_pending(max_files=25), (0, 0))
                 vision.assert_not_called()
         self.assertEqual(memedl.UNNAMEABLE, {})
         self.assertEqual([p.name for p in memedl.pending_files(25)], [NAME])

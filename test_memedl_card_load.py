@@ -78,14 +78,16 @@ class AutoPassTest(unittest.TestCase):
 
     def test_passe_auto_reportee_si_carte_occupee(self):
         (memedl.DIR / "20261129-120000-abcdef.jpg").write_bytes(b"x")
-        with patch.object(memedl, "card_state", return_value=(False, "modele-occupe")), \
+        with patch.object(memedl, "vision_available", return_value=True), \
+             patch.object(memedl, "card_state", return_value=(False, "modele-occupe")), \
              patch.object(memedl, "rename_pending") as rename:
             memedl.rename_if_free()
             rename.assert_not_called()
 
     def test_passe_auto_prend_le_lot_maximal_si_carte_libre(self):
         (memedl.DIR / "20261129-120000-abcdef.jpg").write_bytes(b"x")
-        with patch.object(memedl, "card_state", return_value=(True, "libre")), \
+        with patch.object(memedl, "vision_available", return_value=True), \
+             patch.object(memedl, "card_state", return_value=(True, "libre")), \
              patch.object(memedl, "rename_pending") as rename:
             memedl.rename_if_free()
             rename.assert_called_once_with(max_files=memedl.RENAME_BATCH)
