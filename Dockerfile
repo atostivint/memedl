@@ -19,7 +19,7 @@ RUN apt-get update \
  && useradd --uid 1000 --create-home --shell /usr/sbin/nologin memedl
 
 WORKDIR /app
-COPY memedl.py memedl-ntfy.py /app/
+COPY memedl.py memedl-ntfy.py cookies_store.py /app/
 
 # /data est le montage SMB (partage NAS) ; /state garde l'historique local
 # (URL déjà vues, id ntfy du dernier message).

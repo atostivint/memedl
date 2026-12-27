@@ -4,6 +4,10 @@
 Stdlib only. Intake:  POST /hook  (plain text body, JSON {"url": ...}, or form url=...)
 Gallery:  GET  /            -> HTML grid of downloaded files
 File:     GET  /f/<path>    -> raw file (sous-dossiers / inbox par jour inclus)
+Cookies:  GET  /cookies     -> page de configuration des cookies Instagram
+          POST /cookies     -> enregistre une commande curl (form: curl, site)
+          POST /cookies/test -> teste la session Instagram avec les cookies enregistres
+          GET  /cookies/download -> telecharge cookies.txt (token obligatoire)
 Nom final: <jour>-<HH>-<MM>-<slug>.<ext> (heure de Paris)
 Temp:     <DIR>/../.tmp      -> telechargements en cours, hors du partage visible
 Doublons: <DIR>/_doublons    -> copies identiques (SHA-256), hors galerie
@@ -16,6 +20,8 @@ Config via env:
   MEMEDL_PORT     listen port                   (default 8765)
   MEMEDL_TOKEN    shared secret; require ?token= or X-Token header (default: generated at startup and printed)
   MEMEDL_COOKIES  cookies.txt for instagram     (optional)
+  MEMEDL_COOKIES_STORE  chemin du cookies.txt gere par /cookies (defaut: MEMEDL_COOKIES)
+  MEMEDL_COOKIES_NO_AUTH 1/true/on: /cookies accessible sans token (LAN seulement)
   MEMEDL_BIND     bind address                  (default 127.0.0.1)
   MEMEDL_XBB_URL  XBackBone base URL, e.g. https://xbackbone.example.invalid  (optional: mirror uploads)
   MEMEDL_XBB_TOKEN_FILE  file holding the XBackBone API token               (required for mirroring)
@@ -26,6 +32,7 @@ Config via env:
   MEMEDL_NTFY_TOKEN_FILE file holding the ntfy access token                   (required with URL)
 """
 import hashlib
+import html
 import json
 import mimetypes
 import os
@@ -46,11 +53,25 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+try:
+    import cookies_store
+except ModuleNotFoundError:  # import depuis un autre dossier que celui du script
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import cookies_store
+
 DIR = Path(os.environ.get("MEMEDL_DIR") or Path.home() / "memes").expanduser()
 PORT = int(os.environ.get("MEMEDL_PORT", "8765"))
 BIND = os.environ.get("MEMEDL_BIND", "127.0.0.1")
 TOKEN = os.environ.get("MEMEDL_TOKEN") or secrets.token_urlsafe(12)
 COOKIES = os.environ.get("MEMEDL_COOKIES", "")
+# Le fichier gere par la page /cookies. Retombe sur MEMEDL_COOKIES (chemin
+# historique) quand MEMEDL_COOKIES_STORE n'est pas defini.
+COOKIES_STORE = os.environ.get("MEMEDL_COOKIES_STORE") or COOKIES
+COOKIES_NO_AUTH = (os.environ.get("MEMEDL_COOKIES_NO_AUTH") or "").strip().lower() in {"1", "true", "on"}
+COOKIES_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+MAX_COOKIES_POST = cookies_store.MAX_INPUT_BYTES + 64 * 1024
+COOKIE_SITES = {"instagram": ".instagram.com"}
+COOKIES_TEST_TIMEOUT = 20
 # Les sites servent souvent du WebP ; ce réglage convertit à l'arrivée.
 # "png" (défaut), "jpg" (bien plus léger) ou "" pour ne rien convertir.
 WEBP_TO = os.environ.get("MEMEDL_WEBP_TO", "png").strip().lower()
@@ -817,8 +838,8 @@ def gallery_fetch(url: str, tmp: Path, photos_only: bool = False):
         # Option de l'extracteur twitter : sans elle, gallery-dl télécharge
         # aussi la vidéo, sans piste audio.
         cmd += ["-o", "extractor.twitter.videos=false"]
-    if COOKIES and ("instagram.com" in url or is_x(url)) and Path(COOKIES).exists():
-        cmd += ["--cookies", COOKIES]
+    if COOKIES_STORE and ("instagram.com" in url or is_x(url)) and Path(COOKIES_STORE).exists():
+        cmd += ["--cookies", COOKIES_STORE]
     cmd.append(url)
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     got = sorted([p for p in tmp.rglob("*") if p.is_file()])
@@ -1258,14 +1279,224 @@ figcaption{{font-size:11px;color:#888;word-break:break-all}}
 <div class=g>{items}</div>"""
 
 
+COOKIES_PAGE = """<!doctype html><html lang=fr><head><meta charset=utf-8>
+<title>MemeDL — cookies</title>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<style>
+body{font:15px/1.4 system-ui,sans-serif;margin:0;padding:16px;background:#111;color:#eee;max-width:900px}
+h1{font-size:18px;margin:0 0 12px} h2{font-size:15px;margin:20px 0 8px}
+a{color:#8cf}
+textarea{width:100%;box-sizing:border-box;min-height:160px;background:#1a1a1a;color:#eee;border:1px solid #333;border-radius:8px;padding:8px;font:13px/1.4 ui-monospace,monospace}
+select,button{font:inherit;background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:6px 10px}
+button{cursor:pointer} button:disabled{opacity:.5;cursor:default}
+label{display:block;margin:10px 0 4px}
+.muted{color:#888;font-size:13px}
+.msg{padding:8px 10px;border-radius:6px;margin:0 0 12px;word-break:break-word}
+.ok{background:#143;color:#9f9} .err{background:#411;color:#f99}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{text-align:left;padding:4px 8px;border-bottom:1px solid #222;word-break:break-all}
+th{color:#888;font-weight:600}
+nav{margin:0 0 12px;font-size:13px} nav a{margin-right:12px}
+</style></head><body>
+<nav><a href="__GALLERY_HREF__">Galerie</a>__DOWNLOAD_LINK__</nav>
+<h1>Cookies Instagram</h1>
+__MESSAGE_HTML__
+<form method=post action="__FORM_ACTION__">
+<label for=curl>Coller ici la commande curl</label>
+<textarea id=curl name=curl rows=10 placeholder="curl 'https://www.instagram.com/...' -H 'cookie: ...'" autocomplete=off spellcheck=false></textarea>
+<label for=site>Site</label>
+<select id=site name=site>__SITE_OPTIONS__</select>
+<p><button type=submit>Enregistrer</button></p>
+</form>
+<h2>État enregistré</h2>
+<p class=muted>Dernière mise à jour : __UPDATED__ &middot; __COUNT__ cookie(s) &middot; domaine(s) : __DOMAINS__</p>
+__STATE_HTML__
+<h2>Tester la session</h2>
+<p><button type=button id=test-btn>Tester la session Instagram</button></p>
+<p id=test-result class=muted></p>
+<script>
+(function () {
+  var btn = document.getElementById('test-btn');
+  var out = document.getElementById('test-result');
+  btn.addEventListener('click', function () {
+    btn.disabled = true;
+    out.textContent = 'Vérification en cours…';
+    fetch('__TEST_JS_PATH__', {method: 'POST'})
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        out.textContent = (j.ok ? 'OK — ' : 'Échec — ') + (j.message || '');
+      })
+      .catch(function () { out.textContent = 'Erreur réseau'; })
+      .finally(function () { btn.disabled = false; });
+  });
+})();
+</script>
+</body></html>"""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Empeche urllib de suivre les redirections (sonde de session)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _format_cookie_expiry(expires: int) -> str:
+    if expires <= 0:
+        return "session"
+    try:
+        return datetime.fromtimestamp(expires, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (OverflowError, OSError, ValueError):
+        return "invalide"
+
+
+def _read_netscape_entries(path):
+    """Lit un cookies.txt Netscape. Retourne (entrees, mtime_iso).
+
+    Chaque entree est un dict interne name/domain/expires/value. Les valeurs ne
+    doivent jamais sortir de ce module (ni log, ni HTML).
+    """
+    entries = []
+    if not path:
+        return entries, None
+    path_str = os.fspath(path)
+    try:
+        st = os.stat(path_str)
+    except OSError:
+        return entries, None
+    try:
+        updated = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (OverflowError, OSError, ValueError):
+        updated = None
+    try:
+        raw = Path(path_str).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return entries, updated
+    for line in raw.splitlines():
+        line = line.rstrip("\r\n")
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain, _include, _cpath, _secure, expires_raw, name, value = parts[:7]
+        domain = domain.strip()
+        name = name.strip()
+        if not domain or not name:
+            continue
+        try:
+            expires = int(expires_raw.strip())
+        except ValueError:
+            continue
+        if expires < 0:
+            continue
+        entries.append({"name": name, "domain": domain, "expires": expires, "value": value})
+    return entries, updated
+
+
+def read_cookies_state(path=None) -> dict:
+    """Etat affichable du fichier cookies, sans aucune valeur de cookie."""
+    if path is None:
+        path = COOKIES_STORE
+    configured = bool(str(path or "").strip())
+    entries, updated = _read_netscape_entries(path) if configured else ([], None)
+    exists = configured and os.path.isfile(os.fspath(path))
+    return {
+        "configured": configured,
+        "exists": exists,
+        "updated": updated,
+        "count": len(entries),
+        "domains": sorted({e["domain"] for e in entries}),
+        "cookies": [
+            {"name": e["name"], "domain": e["domain"],
+             "expiry": _format_cookie_expiry(e["expires"])}
+            for e in entries
+        ],
+    }
+
+
+def probe_instagram_session(path=None, timeout: float = COOKIES_TEST_TIMEOUT):
+    """Sonde la session Instagram avec le cookies.txt configure.
+
+    Retourne (ok, message) sans jamais exposer de valeur de cookie. Le test
+    reseau est borne par timeout; les tests unitaires mockent cette fonction.
+    """
+    if path is None:
+        path = COOKIES_STORE
+    if not str(path or "").strip():
+        return False, "aucun fichier cookies configuré"
+    entries, _ = _read_netscape_entries(path)
+    pairs = []
+    for entry in entries:
+        dom = entry["domain"].lstrip(".").lower()
+        if dom == "instagram.com" or dom.endswith(".instagram.com"):
+            name = entry["name"]
+            value = entry["value"]
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name + value):
+                continue
+            pairs.append(f"{name}={value}")
+    if not pairs:
+        return False, "aucun cookie Instagram enregistré"
+    req = urllib.request.Request(
+        "https://www.instagram.com/accounts/edit/",
+        headers={
+            "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                           "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
+            "Accept-Encoding": "identity",
+            "Cookie": "; ".join(pairs),
+        },
+    )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            final_url = (resp.geturl() or "").lower()
+            body = resp.read(256 * 1024).lower()
+            status = getattr(resp, "status", 200)
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        headers = exc.headers
+        try:
+            location = (headers.get("Location") or "") if headers else ""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        if 300 <= code < 400:
+            if "login" in location.lower():
+                return False, "session invalide (redirection vers la connexion Instagram)"
+            return False, f"redirection inattendue (HTTP {code})"
+        if code in (401, 403):
+            return False, f"session refusée (HTTP {code})"
+        return False, f"réponse inattendue (HTTP {code})"
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        reason = getattr(exc, "reason", None)
+        detail = str(reason if reason is not None else exc)[:120]
+        return False, f"vérification impossible ({detail})"
+    if "/accounts/login" in final_url:
+        return False, "session invalide (page de connexion Instagram)"
+    if b"loginform" in body:
+        return False, "session invalide (page de connexion Instagram)"
+    if status == 200:
+        return True, "session Instagram valide"
+    return False, f"réponse inattendue (HTTP {status})"
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "memedl/1.0"
 
-    def _send(self, code: int, body: bytes, ctype="text/plain; charset=utf-8") -> None:
+    def _send(self, code: int, body: bytes, ctype="text/plain; charset=utf-8",
+              headers=None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1283,11 +1514,196 @@ class H(BaseHTTPRequestHandler):
             return True
         return self.headers.get("X-Token") == TOKEN
 
+    def _cookies_auth_ok(self) -> bool:
+        """Auth de /cookies: token ou bypass explicite MEMEDL_COOKIES_NO_AUTH.
+
+        Le bypass ne s'applique JAMAIS aux autres routes ni au telechargement.
+        """
+        return bool(COOKIES_NO_AUTH) or self._auth_ok()
+
+    def _send_cookies(self, code: int, body: bytes,
+                      ctype="text/html; charset=utf-8", extra=None) -> None:
+        headers = dict(COOKIES_HEADERS)
+        if extra:
+            headers.update(extra)
+        self._send(code, body, ctype, headers)
+
+    def _token_query(self) -> str:
+        if not self._auth_ok():
+            return ""
+        return "?token=" + quote(TOKEN, safe="")
+
+    def _cookies_page_html(self, message: str = "", kind: str = "ok") -> bytes:
+        state = read_cookies_state(COOKIES_STORE)
+        token_qs = self._token_query()
+        gallery_href = "/" + token_qs
+        download_link = ""
+        if self._auth_ok() and COOKIES_STORE:
+            href = html.escape("/cookies/download" + token_qs, quote=True)
+            download_link = f' <a href="{href}">Télécharger cookies.txt</a>'
+        message_html = ""
+        if message:
+            cls = "ok" if kind == "ok" else "err"
+            message_html = f'<p class="msg {cls}">{html.escape(message)}</p>'
+        site_options = "".join(
+            f'<option value="{html.escape(name, quote=True)}"'
+            f'{" selected" if name == "instagram" else ""}>{html.escape(name)}</option>'
+            for name in COOKIE_SITES
+        )
+        if not state["configured"]:
+            state_html = ('<p class="muted">Aucun fichier cookies configuré '
+                          '(MEMEDL_COOKIES_STORE ou MEMEDL_COOKIES).</p>')
+        elif not state["cookies"]:
+            state_html = '<p class="muted">Aucun cookie enregistré.</p>'
+        else:
+            rows = "".join(
+                f'<tr><td>{html.escape(c["name"])}</td>'
+                f'<td>{html.escape(c["domain"])}</td>'
+                f'<td>{html.escape(c["expiry"])}</td></tr>'
+                for c in state["cookies"]
+            )
+            state_html = ('<table><thead><tr><th>Nom</th><th>Domaine</th>'
+                          '<th>Expiration</th></tr></thead>'
+                          f'<tbody>{rows}</tbody></table>')
+        updated = html.escape(state["updated"] or "fichier absent")
+        domains = html.escape(", ".join(state["domains"]) or "—")
+        page = (COOKIES_PAGE
+                .replace("__GALLERY_HREF__", html.escape(gallery_href, quote=True))
+                .replace("__DOWNLOAD_LINK__", download_link)
+                .replace("__MESSAGE_HTML__", message_html)
+                .replace("__FORM_ACTION__", html.escape("/cookies" + token_qs, quote=True))
+                .replace("__SITE_OPTIONS__", site_options)
+                .replace("__UPDATED__", updated)
+                .replace("__COUNT__", str(state["count"]))
+                .replace("__DOMAINS__", domains)
+                .replace("__STATE_HTML__", state_html)
+                .replace("__TEST_JS_PATH__", "/cookies/test" + token_qs))
+        return page.encode("utf-8")
+
+    def _handle_cookies_download(self) -> None:
+        # Toujours token obligatoire, meme quand MEMEDL_COOKIES_NO_AUTH=1.
+        if not self._auth_ok():
+            return self._send_cookies(403, b"forbidden\n", "text/plain; charset=utf-8")
+        if not str(COOKIES_STORE or "").strip():
+            return self._send_cookies(404, b"cookies store not configured\n",
+                                      "text/plain; charset=utf-8")
+        try:
+            data = Path(COOKIES_STORE).read_bytes()
+        except FileNotFoundError:
+            return self._send_cookies(404, b"not found\n", "text/plain; charset=utf-8")
+        except OSError:
+            return self._send_cookies(500, b"read error\n", "text/plain; charset=utf-8")
+        return self._send_cookies(
+            200, data, "text/plain; charset=utf-8",
+            {"Content-Disposition": 'attachment; filename="cookies.txt"'})
+
+    def _read_post_body(self, max_bytes: int):
+        """Lit le corps avec plafond. Retourne (donnees|None, code, erreur)."""
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or raw_len == "":
+            return b"", 200, ""
+        try:
+            n = int(raw_len)
+        except (TypeError, ValueError):
+            return None, 400, "longueur de requête invalide"
+        if n < 0:
+            return None, 400, "longueur de requête invalide"
+        if n > max_bytes:
+            self.close_connection = True
+            return None, 413, "requête trop volumineuse"
+        data = self.rfile.read(n) if n else b""
+        if len(data) > max_bytes:
+            self.close_connection = True
+            return None, 413, "requête trop volumineuse"
+        return data, 200, ""
+
+    def _handle_cookies_save(self) -> None:
+        data, code, err = self._read_post_body(MAX_COOKIES_POST)
+        if data is None:
+            return self._send_cookies(code, self._cookies_page_html(err, "err"))
+        raw = data.decode("utf-8", "replace")
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        curl_text = ""
+        site = "instagram"
+        if "json" in ctype:
+            try:
+                payload = json.loads(raw) if raw.strip() else {}
+            except json.JSONDecodeError:
+                return self._send_cookies(
+                    400, self._cookies_page_html("Corps JSON invalide.", "err"))
+            if not isinstance(payload, dict):
+                return self._send_cookies(
+                    400, self._cookies_page_html("Corps JSON invalide.", "err"))
+            curl_text = payload.get("curl") or payload.get("command") or ""
+            if not isinstance(curl_text, str):
+                curl_text = ""
+            site = payload.get("site") or "instagram"
+        elif "form" in ctype or not ctype.strip():
+            if raw:
+                fields = parse_qs(raw, keep_blank_values=True)
+                curl_text = fields.get("curl", fields.get("command", [""]))[0]
+                site = fields.get("site", ["instagram"])[0] or "instagram"
+        else:
+            return self._send_cookies(
+                400, self._cookies_page_html("Type de contenu non pris en charge.", "err"))
+        site = str(site).strip().lower()[:40] or "instagram"
+        domain = COOKIE_SITES.get(site)
+        if domain is None:
+            available = ", ".join(sorted(COOKIE_SITES))
+            return self._send_cookies(
+                400, self._cookies_page_html(
+                    f"Site inconnu : {site}. Sites disponibles : {available}.", "err"))
+        if not str(COOKIES_STORE or "").strip():
+            return self._send_cookies(
+                500, self._cookies_page_html(
+                    "Aucun fichier cookies configuré (MEMEDL_COOKIES_STORE ou MEMEDL_COOKIES).",
+                    "err"))
+        try:
+            summary = cookies_store.write_curl_cookies(
+                curl_text, COOKIES_STORE, domains=domain, allow_missing_url=True)
+        except cookies_store.CookieInputTooLarge as exc:
+            log("cookies: save FAIL (trop volumineux)")
+            return self._send_cookies(
+                413, self._cookies_page_html(f"Commande curl trop volumineuse : {exc}", "err"))
+        except cookies_store.CookieStoreError as exc:
+            log(f"cookies: save FAIL ({type(exc).__name__})")
+            return self._send_cookies(
+                400, self._cookies_page_html(f"Commande curl invalide : {exc}", "err"))
+        except OSError as exc:
+            log("cookies: save FAIL (OSError)")
+            return self._send_cookies(
+                500, self._cookies_page_html(f"Écriture impossible : {exc}", "err"))
+        names = ", ".join(summary.names)
+        log(f"cookies: save OK {summary.cookie_count} cookie(s) domaine={summary.domain}")
+        message = (f"Enregistré : {summary.cookie_count} cookie(s) pour {summary.domain}"
+                   + (f" ({names})" if names else ""))
+        return self._send_cookies(200, self._cookies_page_html(message, "ok"))
+
+    def _handle_cookies_test(self) -> None:
+        data, code, err = self._read_post_body(64 * 1024)
+        if data is None:
+            body = json.dumps({"ok": False, "message": err}).encode("utf-8")
+            return self._send_cookies(code, body, "application/json; charset=utf-8")
+        try:
+            result = probe_instagram_session(COOKIES_STORE)
+            ok, message = bool(result[0]), str(result[1])
+        except Exception as exc:  # noqa: BLE001 - la sonde ne doit pas casser le serveur
+            ok, message = False, f"vérification impossible ({type(exc).__name__})"
+        log(f"cookies: test {'OK' if ok else 'FAIL'}")
+        body = json.dumps({"ok": ok, "message": message}).encode("utf-8")
+        return self._send_cookies(200, body, "application/json; charset=utf-8")
+
     def do_GET(self) -> None:
         u = urlparse(self.path)
         if u.path == "/healthz":
             return self._send(200, json.dumps({"queue": len(QUEUE), **STATS,
                                                "hashes_ready": HASHES_READY.is_set()}).encode())
+        if u.path in ("/cookies/download", "/cookies.txt"):
+            return self._handle_cookies_download()
+        if u.path == "/cookies":
+            if not self._cookies_auth_ok():
+                return self._send_cookies(403, b"forbidden\n", "text/plain; charset=utf-8")
+            return self._send_cookies(200, self._cookies_page_html())
         if not self._auth_ok():
             return self._send(403, b"forbidden\n")
         if u.path == "/":
@@ -1327,6 +1743,15 @@ class H(BaseHTTPRequestHandler):
         self._send(404, b"not found\n")
 
     def do_POST(self) -> None:
+        u = urlparse(self.path)
+        if u.path == "/cookies/test":
+            if not self._cookies_auth_ok():
+                return self._send_cookies(403, b"forbidden\n", "text/plain; charset=utf-8")
+            return self._handle_cookies_test()
+        if u.path == "/cookies":
+            if not self._cookies_auth_ok():
+                return self._send_cookies(403, b"forbidden\n", "text/plain; charset=utf-8")
+            return self._handle_cookies_save()
         if not self._auth_ok():
             return self._send(403, b"forbidden\n")
         n = int(self.headers.get("Content-Length") or 0)
