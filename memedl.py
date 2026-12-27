@@ -89,6 +89,10 @@ SENT_DATES: dict[str, str] = {}
 # sur le PVC ; un /rename manuel rejoue les images ignorées.
 UNNAMEABLE_FILE = DIR.parent / ".state" / "unnameable.json"
 UNNAMEABLE: dict[str, int] = {}
+# Cache disque des SHA-256 : les fichiers restent la source de vérité. Une
+# entrée n'est réutilisée que si (taille, mtime_ns) correspondent encore.
+HASH_CACHE_FILE = DIR.parent / ".state" / "hash-cache.json"
+HASH_CACHE_SCHEMA_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 UNNAMEABLE_LIMIT = max(1, int(os.environ.get("MEMEDL_UNNAMEABLE_LIMIT", "3")))
 GATEWAY = (os.environ.get("MEMEDL_GATEWAY") or "http://localhost:8100").rstrip("/")
 GATEWAY_API_KEY = (os.environ.get("MEMEDL_GATEWAY_API_KEY") or "").strip()
@@ -264,24 +268,142 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _valid_cache_entry(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    size = entry.get("size")
+    mtime_ns = entry.get("mtime_ns")
+    digest = entry.get("sha256")
+    return (isinstance(size, int) and not isinstance(size, bool) and size >= 0
+            and isinstance(mtime_ns, int) and not isinstance(mtime_ns, bool)
+            and isinstance(digest, str)
+            and bool(HASH_CACHE_SCHEMA_SHA256_RE.fullmatch(digest)))
+
+
+def _load_hash_cache() -> dict[str, dict]:
+    """Lit le cache disque ; absent, corrompu ou mal formé => cache vide."""
+    try:
+        raw = json.loads(HASH_CACHE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    cache: dict[str, dict] = {}
+    for rel, entry in raw.items():
+        if isinstance(rel, str) and rel and _valid_cache_entry(entry):
+            cache[rel] = {"size": entry["size"], "mtime_ns": entry["mtime_ns"],
+                          "sha256": entry["sha256"]}
+    return cache
+
+
+def _save_hash_cache(cache: dict[str, dict]) -> None:
+    tmp: Path | None = None
+    try:
+        HASH_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = HASH_CACHE_FILE.with_name(
+            f"{HASH_CACHE_FILE.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        tmp.write_text(json.dumps(cache), encoding="utf-8")
+        os.replace(tmp, HASH_CACHE_FILE)
+        tmp = None
+    except OSError as exc:
+        log(f"HASH-CACHE FAIL {exc}")
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _rel_key(path: Path) -> str | None:
+    try:
+        return path.relative_to(DIR).as_posix()
+    except ValueError:
+        return None
+
+
+def _cache_entry_for(path: Path, digest: str) -> dict | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest}
+
+
+def _update_hash_cache(add: dict[str | None, dict | None] | None = None,
+                       remove: tuple[str | None, ...] = ()) -> None:
+    adds = {rel: entry for rel, entry in (add or {}).items()
+            if rel is not None and entry is not None}
+    removals = [rel for rel in remove if rel is not None]
+    if not adds and not removals:
+        return
+    cache = _load_hash_cache()
+    if not adds and not any(rel in cache for rel in removals):
+        return
+    for rel in removals:
+        cache.pop(rel, None)
+    cache.update(adds)
+    _save_hash_cache(cache)
+
+
 def load_hashes() -> int:
-    """Reconstruit l'index depuis les fichiers (jamais depuis un journal)."""
+    """Reconstruit l'index depuis les fichiers (cache disque incrémental)."""
     with HASH_LOCK:
+        cache = _load_hash_cache()
+        new_cache: dict[str, dict] = {}
         HASHES.clear()
+        reused = computed = 0
         for path in media_files():
             try:
-                HASHES.setdefault(sha256_file(path), path)
+                st = path.stat()
             except OSError as exc:
                 log(f"HASH FAIL {path.name} {exc}")
+                continue
+            rel = path.relative_to(DIR).as_posix()
+            entry = cache.get(rel)
+            if (entry is not None and entry["size"] == st.st_size
+                    and entry["mtime_ns"] == st.st_mtime_ns):
+                digest = entry["sha256"]
+                reused += 1
+            else:
+                try:
+                    digest = sha256_file(path)
+                except OSError as exc:
+                    log(f"HASH FAIL {path.name} {exc}")
+                    continue
+                computed += 1
+            new_cache[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                              "sha256": digest}
+            HASHES.setdefault(digest, path)
+        _save_hash_cache(new_cache)
+        log(f"dedup: {len(HASHES)} media(s) indexe(s) "
+            f"({reused} depuis cache, {computed} hashes)")
     return len(HASHES)
 
 
 def reindex_after_rename(old: Path, new: Path) -> None:
     with HASH_LOCK:
-        for digest, path in list(HASHES.items()):
+        digest = None
+        for d, path in list(HASHES.items()):
             if path == old:
-                HASHES[digest] = new
+                HASHES[d] = new
+                digest = d
+                break
+        old_rel = _rel_key(old)
+        new_rel = _rel_key(new)
+        if digest is None and old_rel is not None:
+            entry = _load_hash_cache().get(old_rel)
+            if entry is not None:
+                digest = entry["sha256"]
+        if digest is None:
+            try:
+                digest = sha256_file(new)
+            except OSError as exc:
+                log(f"HASH FAIL {new.name} {exc}")
+                _update_hash_cache(remove=(old_rel,))
                 return
+        _update_hash_cache(add={new_rel: _cache_entry_for(new, digest)},
+                           remove=(old_rel,))
 
 
 def unique_dest(folder: Path, name: str) -> Path:
@@ -301,17 +423,22 @@ def place_media(src: Path, day: str, prefix: str, index: int) -> Path | None:
             DUP_DIR.mkdir(parents=True, exist_ok=True)
             name = f"{prefix}-{index:02d}{src.suffix.lower()}"
             dest = unique_dest(DUP_DIR, name)
+            src_rel = _rel_key(src)
             src.replace(dest)
             STATS["dupes"] += 1
             kept = HASHES[digest]
             kept_name = kept.relative_to(DIR).as_posix() if DIR in kept.parents else kept.name
+            _update_hash_cache(remove=(src_rel,))
             log(f"DOUBLON {dest.name} == {kept_name} -> _doublons/")
             return None
         box = DIR / day
         box.mkdir(parents=True, exist_ok=True)
         dest = box / f"{prefix}-{index:02d}{src.suffix.lower()}"
+        src_rel = _rel_key(src)
         src.replace(dest)
         HASHES[digest] = dest
+        _update_hash_cache(add={_rel_key(dest): _cache_entry_for(dest, digest)},
+                           remove=(src_rel,))
         return dest
 
 
@@ -1016,7 +1143,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         u = urlparse(self.path)
         if u.path == "/healthz":
-            return self._send(200, json.dumps({"queue": len(QUEUE), **STATS}).encode())
+            return self._send(200, json.dumps({"queue": len(QUEUE), **STATS,
+                                               "hashes_ready": HASHES_READY.is_set()}).encode())
         if not self._auth_ok():
             return self._send(403, b"forbidden\n")
         if u.path == "/":
@@ -1067,7 +1195,8 @@ class H(BaseHTTPRequestHandler):
             if command == "/help":
                 return self._send(200, f"commandes: {COMMANDS}\n".encode())
             if command == "/status":
-                return self._send(200, json.dumps({"queue": len(QUEUE), **STATS}).encode())
+                return self._send(200, json.dumps({"queue": len(QUEUE), **STATS,
+                                                   "hashes_ready": HASHES_READY.is_set()}).encode())
             if command in ("/dedup-dry", "/dedup"):
                 groups, moved = dedup_existing(dry_run=(command == "/dedup-dry"))
                 return self._send(200, f"dedup: {groups} doublon(s) vu(s), {moved} deplace(s)\n".encode())
@@ -1171,7 +1300,7 @@ def renamer() -> None:
 def warm_hashes() -> None:
     """Construit l'index des doublons sans retarder le serveur HTTP."""
     try:
-        log(f"dedup: {load_hashes()} media(s) indexe(s) par SHA-256")
+        load_hashes()
     except Exception as exc:  # noqa: BLE001 - le service doit rester joignable
         log(f"dedup: index FAIL {exc}")
     finally:
