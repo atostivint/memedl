@@ -57,6 +57,13 @@ envois, 20/heure, 30/jour, arrêt après 5 échecs consécutifs. Le jeton est lu
 dans `--token-file` (`/secrets/memedl.token`) ou `MEMEDL_TOKEN` et n'est jamais
 affiché. `--dry-run` n'envoie aucun POST et n'écrit pas l'état.
 
+Un lien déjà soumis n'est ignoré que si aucun `FAIL` plus récent n'apparaît dans
+le journal ; `memedl-seen.txt` reste la référence du téléchargement réussi.
+L'état est vérifié inscriptible avant le premier envoi et tout échec d'écriture
+arrête les POST. Codes de sortie : `0` terminé/dry-run/limite, `2`
+configuration ou jeton absent, `3` échecs consécutifs, `4` plafond horaire, `5`
+plafond journalier, `6` état non sauvegardable, `130` interruption clavier.
+
 ## Tests
 
 ```bash

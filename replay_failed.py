@@ -60,6 +60,16 @@ DEFAULT_MAX_PER_HOUR = 20
 DEFAULT_MAX_PER_DAY = 30
 DEFAULT_MAX_CONSECUTIVE_FAILURES = 5
 STATE_VERSION = 1
+# Codes de sortie CLI (voir --help et README).
+EXIT_CODES = {
+    "done": 0,
+    "limit": 0,
+    "interrupted": 130,
+    "consecutive_failures": 3,
+    "hourly_cap": 4,
+    "daily_cap": 5,
+    "state_error": 6,
+}
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
 URL_TRAILING = ".,;)]}>!\"'"
@@ -204,47 +214,57 @@ def parse_log(text: str) -> tuple[list[tuple[str, float]], dict[str, str]]:
 def event_day(event: dict) -> str:
     """Jour local Europe/Paris où le message ntfy a été envoyé."""
     try:
-        ts = event.get("time")
-        if ts is None:
-            return ""
-        return datetime.fromtimestamp(float(ts), TZ_PARIS).strftime("%Y-%m-%d")
-    except (TypeError, ValueError, OSError, OverflowError):
+        ts = float(event.get("time"))
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(ts) or ts <= 0:
+        return ""
+    try:
+        return datetime.fromtimestamp(ts, TZ_PARIS).strftime("%Y-%m-%d")
+    except (OSError, OverflowError, ValueError):
         return ""
 
 
-def ntfy_event_url(event: dict) -> str:
-    """URL utile d'un événement ntfy, ou "" si bot/alerte/commande/rien."""
+def ntfy_event_urls(event: dict) -> list[str]:
+    """URLs utiles d'un événement ntfy (comme le pont memedl-ntfy).
+
+    Bot, alertes et commandes sont ignorés. Si `click` commence par http(s),
+    il est prioritaire ; sinon toutes les URL du texte sont extraites.
+    """
     if not isinstance(event, dict) or event.get("event") != "message":
-        return ""
+        return []
     tags = event.get("tags")
     if isinstance(tags, str):
         tags = [tags]
     elif not isinstance(tags, (list, tuple)):
         tags = []
     if "memedl-bot" in tags:
-        return ""
+        return []
     if event.get("title") == "MemeDL" and "warning" in tags:
-        return ""
-    text = (event.get("message") or "").strip()
+        return []
+    raw_message = event.get("message")
+    text = raw_message.strip() if isinstance(raw_message, str) else ""
     if text:
         first = text.split()[0].lower()
         if first.startswith("/"):
-            return ""
-    url = ""
-    m = URL_RE.search(text)
-    if m:
-        url = m.group(0)
+            return []
+    raw_click = event.get("click")
+    click = raw_click.strip() if isinstance(raw_click, str) else ""
+    if click.startswith(("http://", "https://")):
+        found = [click]
     else:
-        # Les partages iOS/X mettent le texte dans `message` et l'URL dans
-        # `click` ; on ne s'en sert que si le message n'a aucune URL.
-        click = (event.get("click") or "").strip()
-        if click.startswith(("http://", "https://")):
-            url = URL_RE.match(click).group(0) if URL_RE.match(click) else click
-    return url.rstrip(URL_TRAILING)
+        found = URL_RE.findall(text)
+    return [u.rstrip(URL_TRAILING) for u in found if u.rstrip(URL_TRAILING)]
+
+
+def ntfy_event_url(event: dict) -> str:
+    """Compatibilité : première URL utile d'un événement ntfy."""
+    urls = ntfy_event_urls(event)
+    return urls[0] if urls else ""
 
 
 def parse_ntfy_lines(lines) -> list[tuple[str, float, str]]:
-    """Parse des lignes JSONL ntfy -> (url, timestamp, jour) par message utile."""
+    """Parse des lignes JSONL ntfy -> (url, timestamp, jour) par URL utile."""
     entries: list[tuple[str, float, str]] = []
     for raw in lines or []:
         if isinstance(raw, bytes):
@@ -258,14 +278,18 @@ def parse_ntfy_lines(lines) -> list[tuple[str, float, str]]:
             continue
         if not isinstance(event, dict):
             continue
-        url = ntfy_event_url(event)
-        if not url:
+        urls = ntfy_event_urls(event)
+        if not urls:
             continue
         try:
             ts = float(event.get("time") or 0.0)
-        except (TypeError, ValueError):
+            if not math.isfinite(ts) or ts < 0:
+                ts = 0.0
+        except (TypeError, ValueError, OverflowError):
             ts = 0.0
-        entries.append((url, ts, event_day(event)))
+        day = event_day(event)
+        for url in urls:
+            entries.append((url, ts, day))
     return entries
 
 
@@ -391,6 +415,24 @@ def iso_utc(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def iso_to_ts(value) -> float | None:
+    """Inverse tolérant de iso_utc (None si absent/illisible)."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        return dt.replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
 def utc_hour_window(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H")
 
@@ -504,6 +546,24 @@ def roll_windows(state: ReplayState, now: float) -> None:
         state.day_count = 0
 
 
+def is_already_replayed(cand: Candidate, state: ReplayState) -> bool:
+    """Vrai si la clé a déjà été soumise et qu'aucun FAIL plus récent n'existe.
+
+    Un FAIL journalisé après last_attempts[key] rouvre le candidat ; c'est
+    memedl-seen.txt qui reste la référence pour un téléchargement réussi.
+    """
+    if cand.key not in state.replayed:
+        return False
+    last = iso_to_ts(state.last_attempts.get(cand.key, ""))
+    if last is None:
+        return True
+    return cand.ts <= last
+
+
+def exit_code_for(stop_reason: str) -> int:
+    return EXIT_CODES.get(stop_reason, 1)
+
+
 # ------------------------------------------------------------------ envoi
 def read_token(token_file: str) -> str:
     """Jeton /hook : fichier d'abord, sinon MEMEDL_TOKEN. Jamais journalisé."""
@@ -562,11 +622,12 @@ def run_replay(candidates, *, state: ReplayState, state_path=None,
                max_consecutive_failures: int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
                limit: int | None = None, token: str = "",
                hook: str = DEFAULT_HOOK, poster=None, clock=None, sleep=None,
-               log_func=None, verbose_hosts: bool = False) -> dict:
+               log_func=None) -> dict:
     """Rejoue les candidats un par un avec délai/plafonds/état persistant.
 
     `poster(url, token, sent_at) -> (bool, str)` est injectable pour les tests ;
-    `clock()` et `sleep(s)` aussi (horloge factice).
+    `clock()` et `sleep(s)` aussi (horloge factice). Si l'état ne peut pas être
+    écrit avant le premier POST (ou pendant la boucle), l'envoi s'arrête.
     """
     logger = log_func or log
     clock = clock or (lambda: time.time())
@@ -580,20 +641,43 @@ def run_replay(candidates, *, state: ReplayState, state_path=None,
     failed = 0
     skipped = 0
     stop_reason = "done"
+    state_error = ""
 
     def persist():
         if state_path is not None:
-            try:
-                save_state(state_path, state)
-            except OSError as exc:
-                logger(f"state save FAIL: {exc}")
+            save_state(state_path, state)
+
+    def result() -> dict:
+        return {
+            "submitted": submitted,
+            "failed": failed,
+            "skipped_replayed": skipped,
+            "attempts": attempts,
+            "stop_reason": stop_reason,
+            "state_error": state_error,
+            "state": state,
+        }
 
     state.last_run = iso_utc(clock())
+    if state_path is not None:
+        # Vérifie que l'état est inscriptible AVANT tout POST : sans état
+        # fiable, les plafonds et la reprise ne sont plus garantis.
+        try:
+            persist()
+        except Exception as exc:  # noqa: BLE001 - etat non fiable => stop
+            state_error = str(exc)
+            stop_reason = "state_error"
+            logger(f"state save FAIL: {exc}; arret avant tout envoi")
+            return result()
+
     try:
         for cand in candidates:
-            if cand.key in state.replayed:
+            if is_already_replayed(cand, state):
                 skipped += 1
                 continue
+            if cand.key in state.replayed:
+                # Un FAIL journalisé après la dernière tentative rouvre le lien.
+                state.replayed.discard(cand.key)
             if limit is not None and attempts >= limit:
                 stop_reason = "limit"
                 break
@@ -611,6 +695,8 @@ def run_replay(candidates, *, state: ReplayState, state_path=None,
                 break
             if delay > 0 and state.last_attempt_ts is not None:
                 wait = delay - (now - state.last_attempt_ts)
+                # Horloge en arrière / timestamp futur : borne à [0, delay].
+                wait = max(0.0, min(delay, wait))
                 if wait > 0:
                     logger(f"pause {int(math.ceil(wait))}s avant le prochain envoi")
                     sleep(wait)
@@ -635,22 +721,30 @@ def run_replay(candidates, *, state: ReplayState, state_path=None,
                 failed += 1
                 logger(f"ECHEC {label} -> {detail} "
                        f"(serie={state.consecutive_failures})")
-            persist()
+            try:
+                persist()
+            except Exception as exc:  # noqa: BLE001 - etat non fiable => stop
+                state_error = str(exc)
+                stop_reason = "state_error"
+                logger(f"state save FAIL: {exc}; arret des envois")
+                break
     except KeyboardInterrupt:
         stop_reason = "interrupted"
         logger("interrompu (KeyboardInterrupt), etat sauvegarde")
     finally:
         state.last_run = iso_utc(clock())
-        persist()
-
-    return {
-        "submitted": submitted,
-        "failed": failed,
-        "skipped_replayed": skipped,
-        "attempts": attempts,
-        "stop_reason": stop_reason,
-        "state": state,
-    }
+        if state_path is not None and stop_reason != "state_error":
+            try:
+                persist()
+            except Exception as exc:  # noqa: BLE001 - etat non fiable => stop
+                state_error = str(exc)
+                stop_reason = "state_error"
+                logger(f"state save FAIL: {exc}")
+    if max_consecutive_failures > 0 and \
+            state.consecutive_failures >= max_consecutive_failures and \
+            stop_reason not in ("interrupted", "state_error"):
+        stop_reason = "consecutive_failures"
+    return result()
 
 
 # ------------------------------------------------------------------ dry-run / CLI
@@ -665,7 +759,7 @@ def dry_run_report(candidates, state: ReplayState, max_per_hour: int,
         counts[cand.site] = counts.get(cand.site, 0) + 1
         h = host_of(cand.url) or "?"
         hosts[h] = hosts.get(h, 0) + 1
-    pending = [c for c in candidates if c.key not in state.replayed]
+    pending = [c for c in candidates if not is_already_replayed(c, state)]
     already = len(candidates) - len(pending)
     hour_used = state.hour_count if state.hour_window == utc_hour_window(now) else 0
     day_used = state.day_count if state.day_window == utc_day_window(now) else 0
@@ -694,7 +788,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="replay_failed.py",
         description="Rejoue doucement les liens MemDL en echec "
-                    "(stdlib uniquement, sequentiel, reprenable).")
+                    "(stdlib uniquement, sequentiel, reprenable).",
+        epilog="Codes de sortie: 0 termine/dry-run/limite; 2 configuration ou "
+               "jeton absent; 3 echecs consecutifs; 4 plafond horaire; "
+               "5 plafond journalier; 6 etat non sauvegardable; "
+               "130 interruption clavier.")
     p.add_argument("--log", default=DEFAULT_LOG,
                    help=f"journal memedl (defaut {DEFAULT_LOG})")
     p.add_argument("--seen", default=DEFAULT_SEEN,
@@ -776,7 +874,7 @@ def main(argv=None) -> int:
             log(line)
         return 0
 
-    actionable = [c for c in candidates if c.key not in state.replayed]
+    actionable = [c for c in candidates if not is_already_replayed(c, state)]
     token = read_token(args.token_file)
     if not token and actionable:
         log("jeton memedl absent (--token-file ou MEMEDL_TOKEN)")
@@ -787,11 +885,10 @@ def main(argv=None) -> int:
         delay=args.delay, max_per_hour=args.max_per_hour,
         max_per_day=args.max_per_day,
         max_consecutive_failures=args.max_consecutive_failures,
-        limit=args.limit, token=token, hook=args.hook,
-        verbose_hosts=args.verbose_hosts)
+        limit=args.limit, token=token, hook=args.hook)
     log(f"fin: {result['submitted']} soumis, {result['failed']} echec(s), "
         f"{result['skipped_replayed']} deja rejoues, arret={result['stop_reason']}")
-    return 130 if result["stop_reason"] == "interrupted" else 0
+    return exit_code_for(result["stop_reason"])
 
 
 if __name__ == "__main__":

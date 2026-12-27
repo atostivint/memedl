@@ -171,7 +171,7 @@ class NtfyTest(unittest.TestCase):
         '{"event":"message","id":"m2","time":1798365660,'
         '"message":"https://www.instagram.com/p/XYZ/! "}',
         '{"event":"message","id":"m3","time":1798365720,'
-        '"message":"texte sans lien",'
+        '"message":"texte avec https://x.com/ignore/status/9",'
         '"click":"https://www.instagram.com/p/CLICK/"}',
         '{"event":"message","id":"m4","time":1798365780,'
         '"message":"deux https://x.com/a/status/1 puis https://x.com/b/status/2"}',
@@ -180,14 +180,47 @@ class NtfyTest(unittest.TestCase):
     def test_parse_ignore_bot_alert_command_et_extrait_url(self):
         entries = mod.parse_ntfy_lines(self.FIXTURE)
         urls = [u for u, _, _ in entries]
+        # Comme memedl-ntfy : click http(s) prioritaire, sinon TOUTES les URL
+        # du message ; ponctuation finale retirée.
         self.assertEqual(urls, [
             "https://x.com/u/status/42",
             "https://www.instagram.com/p/XYZ/",
             "https://www.instagram.com/p/CLICK/",
             "https://x.com/a/status/1",
+            "https://x.com/b/status/2",
         ])
         self.assertEqual(entries[0][2], "2026-12-27")
         self.assertTrue(all(ts > 0 for _, ts, _ in entries))
+
+    def test_ntfy_malforme_et_time_zero_sans_crash_ni_1970(self):
+        lines = [
+            '{"event":"message","id":"bad1","time":1798365600,'
+            '"message":123,"click":456}',
+            '{"event":"message","id":"bad2","time":"nope",'
+            '"message":["pas","str"],"click":{"x":1}}',
+            '{"event":"message","id":"bad3","time":0,'
+            '"message":"https://x.com/u/status/5"}',
+            '{"event":"message","id":"bad4","time":-12,'
+            '"message":"https://x.com/u/status/6"}',
+            '{"event":"message","id":"bad5","time":0,'
+            '"message":null,"click":null}',
+        ]
+        entries = mod.parse_ntfy_lines(lines)
+        self.assertEqual([u for u, _, _ in entries], [
+            "https://x.com/u/status/5",
+            "https://x.com/u/status/6",
+        ])
+        # time <= 0 : pas de X-Sent-At 1970.
+        self.assertEqual([day for _, _, day in entries], ["", ""])
+        self.assertEqual(mod.event_day({"time": 0}), "")
+        self.assertEqual(mod.event_day({"time": -1}), "")
+        self.assertEqual(mod.event_day({"time": "nan"}), "")
+        self.assertEqual(mod.event_day({"time": None}), "")
+        cands = mod.candidates_from_sources(
+            [], {}, entries, seen=set(), sites="all")
+        self.assertTrue(all(c.sent_at == "" for c in cands))
+        self.assertEqual(mod.ntfy_event_urls(
+            {"event": "message", "message": 42, "click": 7}), [])
 
     def test_fetch_ntfy_requete_et_entete_sans_fuite(self):
         captured = {}
@@ -342,6 +375,44 @@ class DryRunTest(unittest.TestCase):
         self.assertIn("hotes: www.instagram.com=1, x.com=1", lines)
         self.assertNotIn("status/1", lines)
 
+    def test_dry_run_avec_ntfy_uniquement_get_sans_etat(self):
+        requests = []
+
+        def fake_urlopen(req, timeout=0):
+            requests.append((req.get_method(), req.full_url))
+            self.assertEqual(req.get_method(), "GET")
+            body = (b'{"event":"message","id":"n1","time":1798365600,'
+                    b'"message":"https://x.com/u/status/77"}\n')
+            return FakeResponse(200, body)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tok = root / "ntfy.tok"
+            tok.write_text("NTFY_SECRET_410\n")
+            statef = root / "state.json"
+            out = io.StringIO()
+            with mock.patch.object(mod.urllib.request, "urlopen", fake_urlopen):
+                with contextlib.redirect_stdout(out):
+                    rc = mod.main([
+                        "--log", str(root / "absent.log"),
+                        "--seen", str(root / "absent-seen"),
+                        "--state", str(statef),
+                        "--dry-run",
+                        "--ntfy-url", "https://ntfy.example.invalid",
+                        "--ntfy-topic", "memes",
+                        "--ntfy-token-file", str(tok),
+                    ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(requests), 1)
+            self.assertTrue(requests[0][0] == "GET")
+            self.assertIn("/memes/json?poll=1&since=all", requests[0][1])
+            self.assertFalse(statef.exists())
+            text = out.getvalue()
+            self.assertIn("dry-run: 1 candidat(s)", text)
+            self.assertIn("x=1", text)
+            self.assertNotIn("NTFY_SECRET_410", text)
+            self.assertNotIn("https://x.com", text)
+
 
 class ReplayTest(unittest.TestCase):
     def _cands(self, *specs):
@@ -475,6 +546,147 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(calls3, [])
             self.assertEqual(res3["skipped_replayed"], 3)
             self.assertEqual(res3["attempts"], 0)
+
+    def test_rejoue_si_fail_plus_recent_que_derniere_tentative(self):
+        key = "https://x.com/u/status/1"
+        # FAIL logué 100 s APRÈS la dernière tentative (202) -> à rejouer.
+        newer = self._cands((key, T0 + 100))
+        st = mod.ReplayState()
+        st.replayed.add(key)
+        st.last_attempts[key] = mod.iso_utc(T0)
+        calls = []
+        res = mod.run_replay(
+            newer, state=st, delay=0, token="S",
+            poster=lambda u, t, s: calls.append(u) or (True, "202 queued"),
+            clock=FakeClock(T0 + 200), sleep=lambda s: None,
+            log_func=lambda m: None)
+        self.assertEqual(calls, [key])
+        self.assertEqual(res["submitted"], 1)
+        self.assertEqual(res["skipped_replayed"], 0)
+        self.assertIn(key, st.replayed)
+        self.assertGreater(mod.iso_to_ts(st.last_attempts[key]), T0)
+
+        # FAIL plus ancien (ou égal) : aucun nouveau FAIL -> ignoré.
+        for ts in (T0 - 50, T0):
+            old = self._cands((key, ts))
+            st2 = mod.ReplayState()
+            st2.replayed.add(key)
+            st2.last_attempts[key] = mod.iso_utc(T0)
+            calls2 = []
+            res2 = mod.run_replay(
+                old, state=st2, delay=0, token="S",
+                poster=lambda u, t, s: calls2.append(u) or (True, "202"),
+                clock=FakeClock(T0 + 200), sleep=lambda s: None,
+                log_func=lambda m: None)
+            self.assertEqual(calls2, [])
+            self.assertEqual(res2["skipped_replayed"], 1)
+            self.assertEqual(res2["attempts"], 0)
+
+    def test_attente_bornee_si_horloge_ou_timestamp_futur(self):
+        key = "https://x.com/u/status/1"
+        cands = self._cands((key, T0))
+        st = mod.ReplayState()
+        st.last_attempt_ts = T0 + 3600  # plus tard que l'horloge
+        clock = FakeClock(T0)
+        calls = []
+        res = mod.run_replay(
+            cands, state=st, delay=180, token="S",
+            poster=lambda u, t, s: calls.append((u, clock.now)) or (True, "202"),
+            clock=clock, sleep=clock.sleep, log_func=lambda m: None)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(clock.sleeps, [180.0])
+        self.assertEqual(calls[0][1], T0 + 180)
+        self.assertEqual(res["stop_reason"], "done")
+
+    def test_delai_traverse_minuit_utc_et_roule_compteurs(self):
+        end = datetime(2026, 12, 27, 23, 59, 30,
+                       tzinfo=timezone.utc).timestamp()
+        cands = self._cands(("https://x.com/u/status/1", end))
+        st = mod.ReplayState()
+        st.last_attempt_ts = end - 30
+        st.hour_window = mod.utc_hour_window(end)
+        st.hour_count = 19
+        st.day_window = mod.utc_day_window(end)
+        st.day_count = 29
+        clock = FakeClock(end)
+        calls = []
+        res = mod.run_replay(
+            cands, state=st, delay=180, max_per_hour=20, max_per_day=30,
+            token="S",
+            poster=lambda u, t, s: calls.append(clock.now) or (True, "202"),
+            clock=clock, sleep=clock.sleep, log_func=lambda m: None)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(clock.sleeps, [150.0])
+        self.assertEqual(st.hour_window, "2026-12-28T00")
+        self.assertEqual(st.day_window, "2026-12-28")
+        self.assertEqual((st.hour_count, st.day_count), (1, 1))
+        self.assertEqual(res["stop_reason"], "done")
+
+    def test_echec_save_avant_premier_post_abandonne(self):
+        cands = self._cands(("https://x.com/u/status/1", T0))
+        calls = []
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "state.json"
+            with mock.patch.object(mod, "save_state",
+                                   side_effect=OSError("disque plein")):
+                res = mod.run_replay(
+                    cands, state=mod.ReplayState(), state_path=state_path,
+                    delay=0, token="S",
+                    poster=lambda u, t, s: calls.append(u) or (True, "202"),
+                    clock=FakeClock(T0), sleep=lambda s: None,
+                    log_func=lambda m: None)
+        self.assertEqual(calls, [])
+        self.assertEqual(res["attempts"], 0)
+        self.assertEqual(res["stop_reason"], "state_error")
+        self.assertIn("disque plein", res["state_error"])
+        self.assertEqual(mod.exit_code_for(res["stop_reason"]), 6)
+
+    def test_echec_save_en_cours_arrete_les_posts(self):
+        cands = self._cands(
+            ("https://x.com/u/status/1", T0),
+            ("https://x.com/u/status/2", T0 + 1),
+            ("https://x.com/u/status/3", T0 + 2),
+        )
+        calls = []
+        # 1er save = vérification initiale OK, 2e = après le 1er POST -> échec.
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "state.json"
+            with mock.patch.object(mod, "save_state",
+                                   side_effect=[None, OSError("EIO")]):
+                res = mod.run_replay(
+                    cands, state=mod.ReplayState(), state_path=state_path,
+                    delay=0, token="S",
+                    poster=lambda u, t, s: calls.append(u) or (True, "202"),
+                    clock=FakeClock(T0), sleep=lambda s: None,
+                    log_func=lambda m: None)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(res["attempts"], 1)
+        self.assertEqual(res["stop_reason"], "state_error")
+        self.assertEqual(mod.exit_code_for(res["stop_reason"]), 6)
+
+    def test_cinquieme_echec_dernier_candidat_reste_safety_stop(self):
+        cands = self._cands(
+            ("https://x.com/u/status/1", T0),
+            ("https://x.com/u/status/2", T0 + 1),
+        )
+        calls = []
+        st = mod.ReplayState()
+        res = mod.run_replay(
+            cands, state=st, delay=0, max_consecutive_failures=2,
+            token="S",
+            poster=lambda u, t, s: calls.append(u) or (False, "http 500"),
+            clock=FakeClock(T0), sleep=lambda s: None,
+            log_func=lambda m: None)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(res["stop_reason"], "consecutive_failures")
+        self.assertEqual(mod.exit_code_for("done"), 0)
+        self.assertEqual(mod.exit_code_for("limit"), 0)
+        self.assertNotEqual(mod.exit_code_for("consecutive_failures"), 0)
+        self.assertEqual(mod.exit_code_for("consecutive_failures"), 3)
+        self.assertEqual(mod.exit_code_for("hourly_cap"), 4)
+        self.assertEqual(mod.exit_code_for("daily_cap"), 5)
+        self.assertEqual(mod.exit_code_for("state_error"), 6)
+        self.assertEqual(mod.exit_code_for("interrupted"), 130)
 
     def test_serie_echecs_arrete_et_persiste(self):
         cands = self._cands(*[(f"https://x.com/u/status/{i}", T0 + i)
@@ -667,6 +879,7 @@ class CliTest(unittest.TestCase):
                      "--max-per-day", "--max-consecutive-failures",
                      "--ntfy-url", "--no-state", "--sites", "--order"):
             self.assertIn(flag, text)
+        self.assertIn("Codes de sortie", text)
 
     def test_cli_replay_sur_fixture_synthetique(self):
         with tempfile.TemporaryDirectory() as td:
@@ -708,6 +921,56 @@ class CliTest(unittest.TestCase):
             self.assertTrue(statef.exists())
             saved = json.loads(statef.read_text())
             self.assertEqual(len(saved["replayed"]), 2)
+
+    def test_cli_safety_stops_sortent_non_zero(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            logf = root / "memedl.log"
+            logf.write_text("2026-12-27 10:00:00 fetch https://x.com/u/status/1\n"
+                            "2026-12-27 10:00:01 FAIL boom\n")
+            tok = root / "tok"
+            tok.write_text("S")
+            cases = [
+                (["--max-consecutive-failures", "1"], 3, (False, "http 500")),
+                (["--max-per-hour", "0"], 4, (True, "202 queued")),
+                (["--max-per-day", "0"], 5, (True, "202 queued")),
+            ]
+            for extra, expected_rc, outcome in cases:
+                statef = root / f"state-{expected_rc}.json"
+                out = io.StringIO()
+                with mock.patch.object(mod, "post_url", return_value=outcome), \
+                        contextlib.redirect_stdout(out):
+                    rc = mod.main([
+                        "--log", str(logf), "--seen", str(root / "none"),
+                        "--state", str(statef), "--token-file", str(tok),
+                        "--delay", "0", "--sites", "all", *extra,
+                    ])
+                self.assertEqual(rc, expected_rc)
+                self.assertNotEqual(rc, 0)
+
+    def test_cli_echec_save_etat_abandonne_non_zero(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            logf = root / "memedl.log"
+            logf.write_text("2026-12-27 10:00:00 fetch https://x.com/u/status/1\n"
+                            "2026-12-27 10:00:01 FAIL boom\n")
+            tok = root / "tok"
+            tok.write_text("S")
+            statef = root / "state.json"
+            out = io.StringIO()
+            with mock.patch.object(mod, "save_state",
+                                   side_effect=OSError("disque plein")), \
+                    mock.patch.object(mod, "post_url",
+                                      side_effect=AssertionError("POST interdit")), \
+                    contextlib.redirect_stdout(out):
+                rc = mod.main([
+                    "--log", str(logf), "--seen", str(root / "none"),
+                    "--state", str(statef), "--token-file", str(tok),
+                    "--delay", "0", "--sites", "all",
+                ])
+            self.assertEqual(rc, 6)
+            self.assertIn("state save FAIL", out.getvalue())
+            self.assertFalse(statef.exists())
 
     def test_cli_jeton_absent_refuse_sans_post(self):
         with tempfile.TemporaryDirectory() as td:
