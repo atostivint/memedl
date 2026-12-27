@@ -1678,6 +1678,32 @@ class H(BaseHTTPRequestHandler):
             200, data, "text/plain; charset=utf-8",
             {"Content-Disposition": 'attachment; filename="cookies.txt"'})
 
+    def _drain_post_body(self, max_bytes: int) -> None:
+        """Consomme le corps borne avant un 403 anticipe.
+
+        Sans cela, fermer la socket HTTP/1.0 avec des octets non lus provoque
+        un RST TCP sous Windows (WinError 10053) cote client, qui peut perdre
+        la reponse 403 au lieu de la lire proprement.
+        """
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or raw_len == "":
+            return
+        try:
+            n = int(raw_len)
+        except (TypeError, ValueError):
+            return
+        if n <= 0:
+            return
+        if n > max_bytes:
+            self.close_connection = True
+            return
+        remaining = n
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 64 * 1024))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
     def _read_post_body(self, max_bytes: int):
         """Lit le corps avec plafond. Retourne (donnees|None, code, erreur)."""
         raw_len = self.headers.get("Content-Length")
@@ -1827,17 +1853,22 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path == "/cookies/test":
             if not self._cookies_auth_ok():
+                self._drain_post_body(64 * 1024)
                 return self._send_cookies(403, b"forbidden\n", "text/plain; charset=utf-8")
             if not self._auth_ok() and not self._cookies_same_origin():
+                self._drain_post_body(64 * 1024)
                 return self._send_cookies(403, b"forbidden\n", "text/plain; charset=utf-8")
             return self._handle_cookies_test()
         if u.path == "/cookies":
             if not self._cookies_auth_ok():
+                self._drain_post_body(MAX_COOKIES_POST)
                 return self._send_cookies(403, b"forbidden\n", "text/plain; charset=utf-8")
             if not self._auth_ok() and not self._cookies_same_origin():
+                self._drain_post_body(MAX_COOKIES_POST)
                 return self._send_cookies(403, b"forbidden\n", "text/plain; charset=utf-8")
             return self._handle_cookies_save()
         if not self._auth_ok():
+            self._drain_post_body(64 * 1024)
             return self._send(403, b"forbidden\n")
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n).decode("utf-8", "replace").strip()
