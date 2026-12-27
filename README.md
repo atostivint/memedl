@@ -40,6 +40,23 @@ Variables lues par `memedl.py` :
 
 Variables lues par `memedl-ntfy.py` : `NT_MEMEDL_TOPIC`, `NT_MEMEDL_BASE`, `NT_MEMEDL_HOOK`, `NT_MEMEDL_TOKEN_FILE`, `NT_MEMEDL_HOOK_TOKEN_FILE`, `NT_MEMEDL_SINCE_FILE`, `NT_MEMEDL_PUBLISH_TOKEN_FILE`, `NT_MEMEDL_FIRST_LOOKBACK`.
 
+## Rejouer les liens en échec
+
+`replay_failed.py` (stdlib uniquement, inclus dans l'image) relit les échecs de
+`/data/memedl.log` (et, en option, le cache ntfy), retire les URL déjà dans
+`memedl-seen.txt`, puis renvoie les liens vers `/hook` un par un.
+
+```bash
+python replay_failed.py --dry-run
+python replay_failed.py --log /data/memedl.log --seen /data/memedl-seen.txt \
+    --state /data/.state/replay-state.json
+```
+
+Défauts : sites `instagram,x` (reddit exclu), ordre `newest`, 180 s entre deux
+envois, 20/heure, 30/jour, arrêt après 5 échecs consécutifs. Le jeton est lu
+dans `--token-file` (`/secrets/memedl.token`) ou `MEMEDL_TOKEN` et n'est jamais
+affiché. `--dry-run` n'envoie aucun POST et n'écrit pas l'état.
+
 ## Tests
 
 ```bash
