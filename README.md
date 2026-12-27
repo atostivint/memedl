@@ -32,6 +32,8 @@ Variables lues par `memedl.py` :
 - `MEMEDL_BIND` — défaut `127.0.0.1`
 - `MEMEDL_TOKEN` — généré et affiché au démarrage s'il est absent
 - `MEMEDL_COOKIES` — fichier `cookies.txt` au format Netscape
+- `MEMEDL_COOKIES_STORE` — fichier géré par la page `/cookies` (défaut : `MEMEDL_COOKIES`)
+- `MEMEDL_COOKIES_NO_AUTH` — `1`/`true`/`on` : `/cookies` accessible sans token sur le LAN (le reste et le téléchargement restent protégés ; les POST cross-origin sans token sont refusés, les clients sans en-têtes navigateur comme curl restent acceptés)
 - `MEMEDL_GATEWAY`, `MEMEDL_GATEWAY_API_KEY`, `MEMEDL_VL_MODEL` — renommage vision via la passerelle BC-250 (optionnel)
 - `MEMEDL_WEBP_TO` — conversion WebP (`jpg`, `png` ou vide)
 - `MEMEDL_RENAME_POLL`, `MEMEDL_RENAME_BATCH` — passe de renommage automatique
