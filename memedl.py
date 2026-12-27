@@ -322,12 +322,25 @@ def _rel_key(path: Path) -> str | None:
         return None
 
 
-def _cache_entry_for(path: Path, digest: str) -> dict | None:
+def _is_dup_path(path: Path) -> bool:
     try:
-        st = path.stat()
-    except OSError:
-        return None
-    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest}
+        return "_doublons" in path.relative_to(DIR).parts
+    except ValueError:
+        return False
+
+
+def _hash_stable_stat(path: Path) -> tuple[str, dict]:
+    """Hache path avec un stat stable avant/après lecture (sinon réessaie)."""
+    for _ in range(3):
+        st_before = path.stat()
+        digest = sha256_file(path)
+        st_after = path.stat()
+        if (st_before.st_size == st_after.st_size
+                and st_before.st_mtime_ns == st_after.st_mtime_ns):
+            return digest, {"size": st_after.st_size,
+                            "mtime_ns": st_after.st_mtime_ns,
+                            "sha256": digest}
+    raise OSError(f"fichier modifie pendant le hachage: {path.name}")
 
 
 def _update_hash_cache(add: dict[str | None, dict | None] | None = None,
@@ -383,27 +396,46 @@ def load_hashes() -> int:
 
 def reindex_after_rename(old: Path, new: Path) -> None:
     with HASH_LOCK:
-        digest = None
-        for d, path in list(HASHES.items()):
-            if path == old:
-                HASHES[d] = new
-                digest = d
-                break
         old_rel = _rel_key(old)
         new_rel = _rel_key(new)
-        if digest is None and old_rel is not None:
-            entry = _load_hash_cache().get(old_rel)
-            if entry is not None:
-                digest = entry["sha256"]
-        if digest is None:
+        cache = _load_hash_cache()
+        old_entry = cache.get(old_rel) if old_rel is not None else None
+        stale = [d for d, path in HASHES.items() if path == old]
+        candidate = (stale[0] if stale else
+                     old_entry["sha256"] if old_entry is not None else None)
+        try:
+            new_st = new.stat()
+        except OSError as exc:
+            log(f"HASH FAIL {new.name} {exc}")
+            for d in stale:
+                HASHES.pop(d, None)
+            _update_hash_cache(remove=(old_rel,))
+            return
+        # Ne réutilise un digest que si l'entrée source correspond encore au
+        # fichier renommé : sinon le cache lierait le nouveau stat à un vieux sha.
+        verified = (
+            candidate is not None and old_entry is not None
+            and old_entry["sha256"] == candidate
+            and old_entry["size"] == new_st.st_size
+            and old_entry["mtime_ns"] == new_st.st_mtime_ns)
+        if verified:
+            digest = candidate
+            entry = {"size": new_st.st_size, "mtime_ns": new_st.st_mtime_ns,
+                     "sha256": digest}
+        else:
             try:
-                digest = sha256_file(new)
+                digest, entry = _hash_stable_stat(new)
             except OSError as exc:
                 log(f"HASH FAIL {new.name} {exc}")
+                for d in stale:
+                    HASHES.pop(d, None)
                 _update_hash_cache(remove=(old_rel,))
                 return
-        _update_hash_cache(add={new_rel: _cache_entry_for(new, digest)},
-                           remove=(old_rel,))
+        for d in stale:
+            if HASHES.get(d) == old:
+                HASHES.pop(d, None)
+        HASHES.setdefault(digest, new)
+        _update_hash_cache(add={new_rel: entry}, remove=(old_rel,))
 
 
 def unique_dest(folder: Path, name: str) -> Path:
@@ -417,28 +449,74 @@ def unique_dest(folder: Path, name: str) -> Path:
 
 def place_media(src: Path, day: str, prefix: str, index: int) -> Path | None:
     """Range un média ; une copie identique part dans _doublons et renvoie None."""
+    src_st = src.stat()
     digest = sha256_file(src)
+    recorded = (src_st.st_size, src_st.st_mtime_ns)
+    suffix = src.suffix.lower()
     with HASH_LOCK:
-        if digest in HASHES:
+        src_rel = _rel_key(src)
+        initial_dup = digest in HASHES
+        if initial_dup:
             DUP_DIR.mkdir(parents=True, exist_ok=True)
-            name = f"{prefix}-{index:02d}{src.suffix.lower()}"
-            dest = unique_dest(DUP_DIR, name)
-            src_rel = _rel_key(src)
-            src.replace(dest)
+            dest = unique_dest(DUP_DIR, f"{prefix}-{index:02d}{suffix}")
+        else:
+            box = DIR / day
+            box.mkdir(parents=True, exist_ok=True)
+            dest = box / f"{prefix}-{index:02d}{suffix}"
+        first_dest_rel = _rel_key(dest)
+        src.replace(dest)
+        try:
+            dest_st = dest.stat()
+        except OSError:
+            dest_st = None
+        if (dest_st is not None
+                and (dest_st.st_size, dest_st.st_mtime_ns) == recorded):
+            entry = {"size": dest_st.st_size, "mtime_ns": dest_st.st_mtime_ns,
+                     "sha256": digest}
+        else:
+            # La source a changé entre le hash et le déplacement : on rehache
+            # la destination et on réévalue la décision doublon/unique.
+            try:
+                digest, entry = _hash_stable_stat(dest)
+            except OSError as exc:
+                log(f"HASH FAIL {dest.name} {exc}")
+                _update_hash_cache(remove=(src_rel, first_dest_rel))
+                return None if initial_dup else dest
+        if digest in HASHES:
+            if not _is_dup_path(dest):
+                DUP_DIR.mkdir(parents=True, exist_ok=True)
+                dup_dest = unique_dest(DUP_DIR,
+                                       f"{prefix}-{index:02d}{suffix}")
+                dest.replace(dup_dest)
+                dest = dup_dest
             STATS["dupes"] += 1
             kept = HASHES[digest]
             kept_name = kept.relative_to(DIR).as_posix() if DIR in kept.parents else kept.name
-            _update_hash_cache(remove=(src_rel,))
+            _update_hash_cache(remove=(src_rel, first_dest_rel, _rel_key(dest)))
             log(f"DOUBLON {dest.name} == {kept_name} -> _doublons/")
             return None
-        box = DIR / day
-        box.mkdir(parents=True, exist_ok=True)
-        dest = box / f"{prefix}-{index:02d}{src.suffix.lower()}"
-        src_rel = _rel_key(src)
-        src.replace(dest)
-        HASHES[digest] = dest
-        _update_hash_cache(add={_rel_key(dest): _cache_entry_for(dest, digest)},
-                           remove=(src_rel,))
+        if _is_dup_path(dest):
+            box = DIR / day
+            box.mkdir(parents=True, exist_ok=True)
+            final_dest = box / f"{prefix}-{index:02d}{suffix}"
+            if dest != final_dest:
+                dest.replace(final_dest)
+                dest = final_dest
+            try:
+                st_check = dest.stat()
+            except OSError:
+                st_check = None
+            if (st_check is None or st_check.st_size != entry["size"]
+                    or st_check.st_mtime_ns != entry["mtime_ns"]):
+                try:
+                    digest, entry = _hash_stable_stat(dest)
+                except OSError as exc:
+                    log(f"HASH FAIL {dest.name} {exc}")
+                    _update_hash_cache(remove=(src_rel, first_dest_rel))
+                    return dest
+        HASHES.setdefault(digest, dest)
+        _update_hash_cache(add={_rel_key(dest): entry},
+                           remove=(src_rel, first_dest_rel))
         return dest
 
 

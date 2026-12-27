@@ -1,4 +1,5 @@
 """Tests du dédoublonnage par SHA-256 de memedl (sans réseau ni vision)."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -252,6 +253,167 @@ class DedupTest(unittest.TestCase):
         with patch.object(mod, "sha256_file", wraps=mod.sha256_file) as sha:
             self.assertEqual(mod.load_hashes(), 1)
             sha.assert_not_called()
+
+    def test_reindex_rehashe_si_fichier_modifie_apres_index(self):
+        old = self.make_media("library/2026-01-01/20260101-120000-abc-01.jpg",
+                              b"ancien-contenu")
+        mod.load_hashes()
+        old_digest = mod.sha256_file(old)
+        old.write_bytes(b"nouveau-contenu-different")
+        new = old.with_name("2026-01-01-12-00-nouveau.jpg")
+        old.rename(new)
+        new_digest = mod.sha256_file(new)
+        self.assertNotEqual(old_digest, new_digest)
+        mod.reindex_after_rename(old, new)
+        self.assertNotIn(old_digest, mod.HASHES)
+        self.assertEqual(mod.HASHES, {new_digest: new})
+        rel = "2026-01-01/2026-01-01-12-00-nouveau.jpg"
+        cache = self.read_cache()
+        self.assertEqual(set(cache), {rel})
+        st = new.stat()
+        self.assertEqual(cache[rel], {"size": st.st_size,
+                                      "mtime_ns": st.st_mtime_ns,
+                                      "sha256": new_digest})
+        with patch.object(mod, "sha256_file", wraps=mod.sha256_file) as sha:
+            self.assertEqual(mod.load_hashes(), 1)
+            sha.assert_not_called()
+        self.assertEqual(mod.HASHES, {new_digest: new})
+
+    def test_reindex_cache_fallback_rehashe_si_fichier_modifie(self):
+        a = self.make_media("library/2026-01-01/a.jpg", b"identique")
+        b = self.make_media("library/2026-01-02/b.jpg", b"identique")
+        mod.load_hashes()
+        old_digest = mod.sha256_file(a)
+        self.assertEqual(mod.HASHES, {old_digest: a})
+        b.write_bytes(b"contenu-modifie-apres-index")
+        new = b.with_name("2026-01-02-12-00-modifie.jpg")
+        b.rename(new)
+        new_digest = mod.sha256_file(new)
+        self.assertNotEqual(old_digest, new_digest)
+        mod.reindex_after_rename(b, new)
+        self.assertEqual(mod.HASHES.get(old_digest), a)
+        self.assertEqual(mod.HASHES.get(new_digest), new)
+        rel = "2026-01-02/2026-01-02-12-00-modifie.jpg"
+        cache = self.read_cache()
+        self.assertEqual(set(cache), {"2026-01-01/a.jpg", rel})
+        st = new.stat()
+        self.assertEqual(cache[rel], {"size": st.st_size,
+                                      "mtime_ns": st.st_mtime_ns,
+                                      "sha256": new_digest})
+        with patch.object(mod, "sha256_file", wraps=mod.sha256_file) as sha:
+            self.assertEqual(mod.load_hashes(), 2)
+            sha.assert_not_called()
+        self.assertEqual(mod.HASHES.get(new_digest), new)
+
+    def test_reindex_cache_fallback_sans_modification_reutilise_digest(self):
+        a = self.make_media("library/2026-01-01/a.jpg", b"identique")
+        b = self.make_media("library/2026-01-02/b.jpg", b"identique")
+        mod.load_hashes()
+        digest = mod.sha256_file(a)
+        new = b.with_name("2026-01-02-12-00-identique.jpg")
+        b.rename(new)
+        with patch.object(mod, "sha256_file", wraps=mod.sha256_file) as sha:
+            mod.reindex_after_rename(b, new)
+            sha.assert_not_called()
+        rel = "2026-01-02/2026-01-02-12-00-identique.jpg"
+        self.assertEqual(self.read_cache()[rel]["sha256"], digest)
+        self.assertEqual(set(self.read_cache()),
+                         {"2026-01-01/a.jpg", rel})
+
+    def test_place_media_rehashe_si_source_modifiee_apres_hash(self):
+        existing = self.make_media("library/2026-01-01/a.jpg", b"existant")
+        mod.load_hashes()
+        existing_digest = mod.sha256_file(existing)
+        src = self.make_media("incoming/b.jpg", b"initial")
+        initial_digest = mod.sha256_file(src)
+        new_data = b"contenu-mute-pendant-le-placement"
+        expected_digest = hashlib.sha256(new_data).hexdigest()
+        real_sha = mod.sha256_file
+        mutated = {"done": False}
+
+        def mutating_sha(path):
+            digest = real_sha(path)
+            if path == src and not mutated["done"]:
+                mutated["done"] = True
+                src.write_bytes(new_data)
+            return digest
+
+        with patch.object(mod, "sha256_file", side_effect=mutating_sha):
+            dest = mod.place_media(src, "2026-01-02", "stamp-tag", 1)
+        self.assertTrue(mutated["done"])
+        self.assertIsNotNone(dest)
+        self.assertEqual(dest.read_bytes(), new_data)
+        self.assertEqual(mod.HASHES.get(expected_digest), dest)
+        self.assertNotIn(initial_digest, mod.HASHES)
+        self.assertEqual(mod.STATS["dupes"], 0)
+        cache = self.read_cache()
+        rel = "2026-01-02/stamp-tag-01.jpg"
+        st = dest.stat()
+        self.assertEqual(cache[rel], {"size": st.st_size,
+                                      "mtime_ns": st.st_mtime_ns,
+                                      "sha256": expected_digest})
+        self.assertEqual(cache["2026-01-01/a.jpg"]["sha256"], existing_digest)
+
+    def test_place_media_mutation_invalide_decision_doublon(self):
+        kept = self.make_media("library/2026-01-01/a.jpg", b"identique")
+        mod.load_hashes()
+        kept_digest = mod.sha256_file(kept)
+        src = self.make_media("incoming/b.jpg", b"identique")
+        new_data = b"devenu-unique"
+        new_digest = hashlib.sha256(new_data).hexdigest()
+        real_sha = mod.sha256_file
+        mutated = {"done": False}
+
+        def mutating_sha(path):
+            digest = real_sha(path)
+            if path == src and not mutated["done"]:
+                mutated["done"] = True
+                src.write_bytes(new_data)
+            return digest
+
+        with patch.object(mod, "sha256_file", side_effect=mutating_sha):
+            dest = mod.place_media(src, "2026-01-02", "stamp-tag", 1)
+        self.assertTrue(mutated["done"])
+        self.assertEqual(dest, mod.DIR / "2026-01-02" / "stamp-tag-01.jpg")
+        self.assertEqual(dest.read_bytes(), new_data)
+        self.assertFalse(mod.DUP_DIR.exists() and any(mod.DUP_DIR.iterdir()))
+        self.assertEqual(mod.STATS["dupes"], 0)
+        self.assertEqual(mod.HASHES[kept_digest], kept)
+        self.assertEqual(mod.HASHES[new_digest], dest)
+        cache = self.read_cache()
+        self.assertEqual(set(cache), {"2026-01-01/a.jpg",
+                                      "2026-01-02/stamp-tag-01.jpg"})
+        st = dest.stat()
+        self.assertEqual(cache["2026-01-02/stamp-tag-01.jpg"],
+                         {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                          "sha256": new_digest})
+
+    def test_place_media_mutation_cree_un_doublon(self):
+        kept = self.make_media("library/2026-01-01/a.jpg", b"identique")
+        mod.load_hashes()
+        kept_digest = mod.sha256_file(kept)
+        src = self.make_media("incoming/b.jpg", b"unique-au-depart")
+        initial_digest = mod.sha256_file(src)
+        new_data = b"identique"
+        real_sha = mod.sha256_file
+        mutated = {"done": False}
+
+        def mutating_sha(path):
+            digest = real_sha(path)
+            if path == src and not mutated["done"]:
+                mutated["done"] = True
+                src.write_bytes(new_data)
+            return digest
+
+        with patch.object(mod, "sha256_file", side_effect=mutating_sha):
+            dest = mod.place_media(src, "2026-01-02", "stamp-tag", 1)
+        self.assertTrue(mutated["done"])
+        self.assertIsNone(dest)
+        self.assertNotEqual(kept_digest, initial_digest)
+        self.assertEqual(len(list(mod.DUP_DIR.iterdir())), 1)
+        self.assertEqual(mod.STATS["dupes"], 1)
+        self.assertEqual(mod.HASHES, {kept_digest: kept})
+        self.assertEqual(set(self.read_cache()), {"2026-01-01/a.jpg"})
 
     def test_ecriture_atomique_sans_fichier_tmp_residuel(self):
         self.make_media("library/2026-01-01/a.jpg", b"un")
