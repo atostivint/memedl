@@ -7,19 +7,28 @@ priv fn write_text(s: str) needs { std.sys.Stdio } {
     let _ = written
 }
 
+priv fn serve_stub() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    match ServeConfig.from_env() {
+        .Some(cfg) => {
+            write_text("memedl serve: stub (Blood socle, server not integrated yet) bind ${cfg.bind}:${cfg.port} dir ${cfg.dir}\n")
+            0u8
+        },
+        .None => {
+            write_text("memedl serve: fatal: token generation failed (random unavailable), refusing to start\n")
+            2u8
+        },
+    }
+}
+
 priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let args = std.os.args()
     let cmd: str = if args.is_empty() { "" } else { args[0].clone() }
     match cmd {
         "" => {
-            let cfg = ServeConfig.from_env()
-            write_text("memedl serve: stub (Blood socle, server not integrated yet) bind ${cfg.bind}:${cfg.port} dir ${cfg.dir}\n")
-            0u8
+            serve_stub()
         },
         "serve" => {
-            let cfg = ServeConfig.from_env()
-            write_text("memedl serve: stub (Blood socle, server not integrated yet) bind ${cfg.bind}:${cfg.port} dir ${cfg.dir}\n")
-            0u8
+            serve_stub()
         },
         "ntfy" => {
             let cfg = NtfyConfig.from_env()

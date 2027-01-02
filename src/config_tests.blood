@@ -1,8 +1,26 @@
 namespace memedl
 
+priv layer std.sys.Random.Broken: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let _ = n
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+
+@derive(Copy)
+priv struct ServeLoadFailed {}
+
+priv fn load_serve() -> ServeConfig needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { ServeLoadFailed } {
+    match ServeConfig.from_env() {
+        .Some(c) => c,
+        .None => fail ServeLoadFailed {},
+    }
+}
+
 test "serve config defaults generate a token and stay within bounds" {
     provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed } {
-        let cfg = ServeConfig.from_env()
+        let cfg = load_serve()?
         assert cfg.port == 8765u64
         assert cfg.bind == "127.0.0.1"
         assert cfg.gateway == "http://localhost:8100"
@@ -47,7 +65,7 @@ test "serve config reads env overrides and clamps numeric bounds" {
         std.sys.Env.Test.set("MEMEDL_ALERT_COOLDOWN", "5")
         std.sys.Env.Test.set("MEMEDL_LOG_MAX_BYTES", "1024")
         std.sys.Env.Test.set("MEMEDL_LOG_FILE", "/data/memedl.log")
-        let cfg = ServeConfig.from_env()
+        let cfg = load_serve()?
         assert cfg.port == 9999u64
         assert cfg.bind == "0.0.0.0"
         assert cfg.cookies == "/data/cookies.txt"
@@ -76,7 +94,7 @@ test "serve config invalid port and zero batch fall back to bounds" {
         std.sys.Env.Test.set("MEMEDL_PORT", "not-a-port")
         std.sys.Env.Test.set("MEMEDL_RENAME_BATCH", "0")
         std.sys.Env.Test.set("MEMEDL_WEBP_TO", "gif")
-        let cfg = ServeConfig.from_env()
+        let cfg = load_serve()?
         assert cfg.port == 8765u64
         assert cfg.rename_batch == 1u64
         assert cfg.webp_to == "png"
@@ -119,5 +137,25 @@ test "ntfy config defaults and hook token file loading" {
         assert !ntfy_hook_token_matches(cfg, "wrong")
         let shown = std.text.show(cfg)
         assert !shown.contains("hook-secret-value")
+    }
+}
+
+test "serve config preserves explicitly empty webp_to" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Env.Test.set("MEMEDL_WEBP_TO", "")
+        let cfg = load_serve()?
+        assert cfg.webp_to == ""
+    }
+}
+
+test "serve config fails closed when token generation fails" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Broken } {
+        assert ServeConfig.from_env() is .None
+        assert generate_token() is .None
+    }
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Broken } {
+        std.sys.Env.Test.set("MEMEDL_TOKEN", "explicit-token")
+        let cfg = load_serve()?
+        assert serve_token_matches(cfg, "explicit-token")
     }
 }

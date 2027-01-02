@@ -131,18 +131,18 @@ pub fn read_secret_file(path: str) -> std.Redacted<str> needs { std.sys.Fs } {
 }
 
 /// Generates a 32-char lowercase hex token from 16 bytes of host randomness.
-/// If the host random service fails twice (not expected from `Random.Live` or
-/// `Random.Fixed`), a documented degraded placeholder is returned instead of an
-/// empty token; callers needing fail-closed behaviour should check for it.
-pub fn generate_token() -> str needs { std.sys.Random } {
+/// Fail-closed: returns .None when the host random service fails twice
+/// (not expected from Random.Live or Random.Fixed); there is deliberately
+/// no predictable fallback credential.
+pub fn generate_token() -> Option<str> needs { std.sys.Random } {
     let first: Option<Vec<u8>> = try std.sys.Random.bytes(16u64)
     match first {
-        .Some(b) => std.enc.hex_str(b.view_of()),
+        .Some(b) => .Some(std.enc.hex_str(b.view_of())),
         .None => {
             let second: Option<Vec<u8>> = try std.sys.Random.bytes(16u64)
             match second {
-                .Some(b) => std.enc.hex_str(b.view_of()),
-                .None => "memedl-random-unavailable",
+                .Some(b) => .Some(std.enc.hex_str(b.view_of())),
+                .None => .None,
             }
         },
     }
@@ -156,11 +156,22 @@ priv fn default_dir() -> str needs { std.sys.Env } {
 }
 
 priv fn normalize_webp_to(raw: str) -> str {
-    let low = std.text.lower(raw)
+    let trimmed = raw.trim().clone()
+    let low = std.text.lower(trimmed)
     if low == "jpg" || low.is_empty() {
         low
     } else {
         "png"
+    }
+}
+
+/// MEMEDL_WEBP_TO distinguishes unset from explicitly set: absent defaults to
+/// png, while an explicitly set empty value stays empty (documented
+/// no-conversion mode in memedl.py). Other variables keep unset-or-empty.
+priv fn webp_to_from_env() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("MEMEDL_WEBP_TO") {
+        .Some(v) => normalize_webp_to(v),
+        .None => "png",
     }
 }
 
@@ -173,8 +184,9 @@ priv fn serve_token_matches(cfg: ServeConfig, candidate: str) -> bool {
 /// Empty or unparsable numeric values fall back to the documented defaults;
 /// `rename_poll`, `rename_batch`, `unnameable_limit` and `alert_cooldown`
 /// are clamped to their bounds. When `MEMEDL_TOKEN` is absent a non-empty
-/// random token is generated.
-pub fn ServeConfig.from_env() -> ServeConfig needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+/// random token is generated. Returns .None (fail-closed) when MEMEDL_TOKEN is
+/// absent and token generation fails; callers must refuse to start then.
+pub fn ServeConfig.from_env() -> Option<ServeConfig> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
     let dir = env_or("MEMEDL_DIR", default_dir())
     let cookies = env_or("MEMEDL_COOKIES", "")
     let cookies_store = match env_trimmed("MEMEDL_COOKIES_STORE") {
@@ -183,14 +195,17 @@ pub fn ServeConfig.from_env() -> ServeConfig needs { std.sys.Env, std.sys.Fs, st
     }
     let token = match env_trimmed("MEMEDL_TOKEN") {
         .Some(v) => std.Redacted.new(v),
-        .None => std.Redacted.new(generate_token()),
+        .None => match generate_token() {
+            .Some(t) => std.Redacted.new(t),
+            .None => return .None,
+        },
     }
     let port = valid_port(env_u64("MEMEDL_PORT", 8765u64), 8765u64)
     let xbb_token_file = env_or("MEMEDL_XBB_TOKEN_FILE", "")
     let ntfy_token_file = env_or("MEMEDL_NTFY_TOKEN_FILE", "")
     let xbb_token = read_secret_file(xbb_token_file.clone())
     let ntfy_token = read_secret_file(ntfy_token_file.clone())
-    ServeConfig {
+    .Some(ServeConfig {
         dir: dir,
         port: port,
         bind: env_or("MEMEDL_BIND", "127.0.0.1"),
@@ -198,7 +213,7 @@ pub fn ServeConfig.from_env() -> ServeConfig needs { std.sys.Env, std.sys.Fs, st
         cookies: cookies,
         cookies_store: cookies_store,
         cookies_no_auth: env_bool("MEMEDL_COOKIES_NO_AUTH"),
-        webp_to: normalize_webp_to(env_or("MEMEDL_WEBP_TO", "png")),
+        webp_to: webp_to_from_env(),
         cors_origin: env_or("MEMEDL_CORS_ORIGIN", ""),
         xbb_url: strip_trailing_slashes(env_or("MEMEDL_XBB_URL", "")),
         xbb_token_file: xbb_token_file,
@@ -218,7 +233,7 @@ pub fn ServeConfig.from_env() -> ServeConfig needs { std.sys.Env, std.sys.Fs, st
         alert_cooldown: clamp_min(env_u64("MEMEDL_ALERT_COOLDOWN", 1800u64), 60u64),
         log_max_bytes: env_u64("MEMEDL_LOG_MAX_BYTES", 5242880u64),
         log_file: env_or("MEMEDL_LOG_FILE", ""),
-    }
+    })
 }
 
 /// Constant-time check of a candidate against the redacted hook token of the bridge.
