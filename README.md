@@ -40,6 +40,30 @@ Variables lues par `memedl.py` :
 
 Variables lues par `memedl-ntfy.py` : `NT_MEMEDL_TOPIC`, `NT_MEMEDL_BASE`, `NT_MEMEDL_HOOK`, `NT_MEMEDL_TOKEN_FILE`, `NT_MEMEDL_HOOK_TOKEN_FILE`, `NT_MEMEDL_SINCE_FILE`, `NT_MEMEDL_PUBLISH_TOKEN_FILE`, `NT_MEMEDL_FIRST_LOOKBACK`.
 
+## Rejouer les liens en échec
+
+`replay_failed.py` (stdlib uniquement, inclus dans l'image) relit les échecs de
+`/data/memedl.log` (et, en option, le cache ntfy), retire les URL déjà dans
+`memedl-seen.txt`, puis renvoie les liens vers `/hook` un par un.
+
+```bash
+python replay_failed.py --dry-run
+python replay_failed.py --log /data/memedl.log --seen /data/memedl-seen.txt \
+    --state /data/.state/replay-state.json
+```
+
+Défauts : sites `instagram,x` (reddit exclu), ordre `newest`, 180 s entre deux
+envois, 20/heure, 30/jour, arrêt après 5 échecs consécutifs. Le jeton est lu
+dans `--token-file` (`/secrets/memedl.token`) ou `MEMEDL_TOKEN` et n'est jamais
+affiché. `--dry-run` n'envoie aucun POST et n'écrit pas l'état.
+
+Un lien déjà soumis n'est ignoré que si aucun `FAIL` plus récent n'apparaît dans
+le journal ; `memedl-seen.txt` reste la référence du téléchargement réussi.
+L'état est vérifié inscriptible avant le premier envoi et tout échec d'écriture
+arrête les POST. Codes de sortie : `0` terminé/dry-run/limite, `2`
+configuration ou jeton absent, `3` échecs consécutifs, `4` plafond horaire, `5`
+plafond journalier, `6` état non sauvegardable, `130` interruption clavier.
+
 ## Tests
 
 ```bash
