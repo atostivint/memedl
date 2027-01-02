@@ -1,0 +1,128 @@
+namespace memedl
+
+test "canonical url distinguishes youtube videos by v parameter" {
+    assert canonical_url("https://www.youtube.com/watch?v=AAA") == "https://www.youtube.com/watch?v=AAA"
+    assert canonical_url("https://www.youtube.com/watch?v=BBB") == "https://www.youtube.com/watch?v=BBB"
+    assert canonical_url("https://www.youtube.com/watch?v=AAA") != canonical_url("https://www.youtube.com/watch?v=BBB")
+    assert canonical_url("https://www.youtube.com/watch?t=42&v=AAA&utm_source=x") == "https://www.youtube.com/watch?v=AAA"
+}
+
+test "canonical url unifies twitter variants and drops tracking and fragment" {
+    let a = canonical_url("https://twitter.com/u/status/1?s=20&t=x#top")
+    let b = canonical_url("https://x.com/u/status/1")
+    assert a == b
+    assert a == "https://x.com/u/status/1"
+    assert canonical_url("https://www.twitter.com/u/status/1/") == "https://x.com/u/status/1"
+    assert canonical_url("https://mobile.twitter.com/u/status/1?utm_campaign=y") == "https://x.com/u/status/1"
+    assert canonical_url("HTTPS://WWW.X.COM/u/status/1?ref=share") == "https://x.com/u/status/1"
+}
+
+test "canonical url sorts params keeps identifiers and default port handling" {
+    assert canonical_url("https://example.invalid/p?b=2&a=1&fbclid=zzz") == "https://example.invalid/p?a=1&b=2"
+    assert canonical_url("https://example.invalid/watch?id=42&feature=share") == "https://example.invalid/watch?id=42"
+    assert canonical_url("http://example.invalid:80/a/") == "http://example.invalid/a"
+    assert canonical_url("https://example.invalid:8443/a") == "https://example.invalid:8443/a"
+}
+
+test "is instagram is strict on host" {
+    assert !is_instagram("https://evil.example/?ref=instagram.com")
+    assert !is_instagram("https://evil.example/instagram.com/p/abc/")
+    assert !is_instagram("https://instagram.com.evil.example/p/abc/")
+    assert !is_instagram("https://notinstagram.com/p/abc/")
+    assert is_instagram("https://www.instagram.com/p/abc/")
+    assert is_instagram("https://instagram.com/p/abc/")
+    assert is_instagram("https://sub.instagram.com/p/abc/")
+}
+
+test "is x and is direct media classification" {
+    assert is_x("https://twitter.com/u/status/1")
+    assert is_x("https://www.x.com/u/status/1")
+    assert !is_x("https://x.com.evil.example/u")
+    assert !is_x("https://example.invalid/?u=x.com")
+    assert is_direct_media("https://v16.tiktokcdn-us.com/video/tos/photo.jpg")
+    assert is_direct_media("https://scontent.cdninstagram.com/photo.jpg")
+    assert is_direct_media("https://files.example.invalid/pic.PNG")
+    assert is_direct_media("https://files.example.invalid/clip.mp4?token=1")
+    assert !is_direct_media("https://www.instagram.com/p/abc/")
+    assert !is_direct_media("https://www.tiktok.com/@user/video/123")
+    assert !is_direct_media("https://x.com/u/status/1/photo.jpg")
+    assert !is_direct_media("https://example.invalid/page.html")
+}
+
+test "slug extracts instagram shortcode else sanitized tail" {
+    assert slug("https://www.instagram.com/p/AbC123_-x/") == "AbC123_-x"
+    assert slug("https://www.instagram.com/reel/XYZ789/?igsh=zz") == "XYZ789"
+    assert slug("https://example.invalid/some/path/my-file.jpg") == "my-file_jpg"
+    assert slug("https://example.invalid/") == "item"
+    assert slug("https://example.invalid/a/b/c d!.png") == "c_d__png"
+}
+
+test "slugify strips accents stops case and bounds" {
+    assert slugify("Le Renard Qui Saute Tres Haut") == "renard-qui-saute-tres-haut"
+    let accented: str = "Caf"
+    accented.push(std.text.from_scalar(233u32))
+    accented.push(" de Fleche")
+    assert slugify(accented) == "cafe-de-fleche"
+    assert slugify("The Quick Brown Fox Jumps Over Dogs And Cats Forever Running") == "quick-brown-fox-jumps-over-dogs-and"
+    assert slugify("un deux") == "deux"
+    assert slugify("") == ""
+    assert slugify("a bb ccc dddd", 2u64, 60u64) == "bb-ccc"
+    assert slugify("aaaa bbbb cccc", 7u64, 9u64) == "aaaa-bbbb"
+}
+
+test "machine name patterns match python four patterns only" {
+    assert is_machine_name("20261121-143015-photo.jpg")
+    assert is_machine_name("abcdefghijk.jpg")
+    assert is_machine_name("AbC123xYz99.PNG")
+    assert is_machine_name("12345678901234567890.jpeg")
+    assert is_machine_name("123456_12_34_n.jpg")
+    assert is_machine_name("1234567_1_2_n.png")
+    assert is_machine_name("image.jpg")
+    assert is_machine_name("unnamed.webp")
+    assert is_machine_name("screenshot.png")
+    assert is_machine_name("img_0042.jpg")
+    assert !is_machine_name("2026-01-15-renard-qui-saute.jpg")
+    assert !is_machine_name("short.jpg")
+    assert !is_machine_name("a-very-descriptive-name.jpg")
+    assert !is_machine_name("img_.jpg")
+    assert !is_machine_name("1234_1_2_n.jpg")
+    assert !is_machine_name("my-image.jpg")
+}
+
+test "paris posix winter timestamp rolls to next day" {
+    let ts = std.time.parse_rfc3339("2026-01-15T23:30:00Z")?
+    let secs = ts.ns / 1000000000i64
+    assert paris_offset_secs_at(secs) == 3600
+    assert paris_day_posix(secs) == "2026-01-16"
+    assert paris_hhmm_posix(secs) == "00-30"
+}
+
+test "paris posix summer timestamp uses cest offset" {
+    let ts = std.time.parse_rfc3339("2026-07-15T22:30:00Z")?
+    let secs = ts.ns / 1000000000i64
+    assert paris_offset_secs_at(secs) == 7200
+    assert paris_day_posix(secs) == "2026-07-16"
+    assert paris_hhmm_posix(secs) == "00-30"
+}
+
+test "paris in zone with fixed cet zone matches winter expectation" {
+    let ts = std.time.parse_rfc3339("2026-01-15T23:30:00Z")?
+    let secs = ts.ns / 1000000000i64
+    let cet = time.TimeZone.fixed(3600, "CET")
+    assert paris_day_in_zone(cet, secs) == "2026-01-16"
+    assert paris_hhmm_in_zone(cet, secs) == "00-30"
+    let utc = time.TimeZone.utc()
+    assert paris_day_in_zone(utc, secs) == "2026-01-15"
+    assert paris_hhmm_in_zone(utc, secs) == "23-30"
+}
+
+test "time part posix parses machine prefix else fallback" {
+    let fallback_ts = std.time.parse_rfc3339("2026-01-15T23:30:00Z")?
+    let fallback = fallback_ts.ns / 1000000000i64
+    assert time_part_posix("20260715-223000-photo.jpg", fallback) == "00-30"
+    assert time_part_posix("20260115-233000-photo.jpg", fallback) == "00-30"
+    assert time_part_posix("renard-qui-saute.jpg", fallback) == "00-30"
+    let summer = std.time.parse_rfc3339("2026-07-15T10:15:00Z")?
+    let summer_secs = summer.ns / 1000000000i64
+    assert time_part_posix("plain-name.jpg", summer_secs) == "12-15"
+}

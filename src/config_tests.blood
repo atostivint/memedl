@@ -1,0 +1,123 @@
+namespace memedl
+
+test "serve config defaults generate a token and stay within bounds" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let cfg = ServeConfig.from_env()
+        assert cfg.port == 8765u64
+        assert cfg.bind == "127.0.0.1"
+        assert cfg.gateway == "http://localhost:8100"
+        assert cfg.vl_model == "Qwen2.5-VL-7B-Instruct-Q4_K_M"
+        assert cfg.webp_to == "png"
+        assert cfg.cors_origin == ""
+        assert !cfg.cookies_no_auth
+        assert !cfg.no_vision
+        assert cfg.unnameable_limit == 3u64
+        assert cfg.rename_poll == 60u64
+        assert cfg.rename_batch == 25u64
+        assert cfg.defer_max == 14400u64
+        assert cfg.alert_cooldown == 1800u64
+        assert cfg.log_max_bytes == 5242880u64
+        assert cfg.cookies_store == cfg.cookies
+        let token: str = std.Redacted.expose(cfg.token).to_owned()
+        assert !token.is_empty()
+        assert token.len() == 32u64
+        assert serve_token_matches(cfg, token.clone())
+        assert !serve_token_matches(cfg, "not-the-token")
+        let shown = std.text.show(cfg)
+        assert !shown.contains(token.clone())
+        assert shown.contains("<REDACTED>")
+    }
+}
+
+test "serve config reads env overrides and clamps numeric bounds" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Env.Test.set("MEMEDL_PORT", "9999")
+        std.sys.Env.Test.set("MEMEDL_BIND", "0.0.0.0")
+        std.sys.Env.Test.set("MEMEDL_TOKEN", "test-server-token")
+        std.sys.Env.Test.set("MEMEDL_COOKIES", "/data/cookies.txt")
+        std.sys.Env.Test.set("MEMEDL_COOKIES_NO_AUTH", "on")
+        std.sys.Env.Test.set("MEMEDL_WEBP_TO", "JPG")
+        std.sys.Env.Test.set("MEMEDL_GATEWAY", "http://gateway.example.invalid/")
+        std.sys.Env.Test.set("MEMEDL_GATEWAY_API_KEY", "test-gateway-key")
+        std.sys.Env.Test.set("MEMEDL_NO_VISION", "1")
+        std.sys.Env.Test.set("MEMEDL_UNNAMEABLE_LIMIT", "0")
+        std.sys.Env.Test.set("MEMEDL_RENAME_POLL", "1")
+        std.sys.Env.Test.set("MEMEDL_RENAME_BATCH", "999")
+        std.sys.Env.Test.set("MEMEDL_DEFER_MAX", "42")
+        std.sys.Env.Test.set("MEMEDL_ALERT_COOLDOWN", "5")
+        std.sys.Env.Test.set("MEMEDL_LOG_MAX_BYTES", "1024")
+        std.sys.Env.Test.set("MEMEDL_LOG_FILE", "/data/memedl.log")
+        let cfg = ServeConfig.from_env()
+        assert cfg.port == 9999u64
+        assert cfg.bind == "0.0.0.0"
+        assert cfg.cookies == "/data/cookies.txt"
+        assert cfg.cookies_store == "/data/cookies.txt"
+        assert cfg.cookies_no_auth
+        assert cfg.webp_to == "jpg"
+        assert cfg.gateway == "http://gateway.example.invalid"
+        assert cfg.no_vision
+        assert cfg.unnameable_limit == 1u64
+        assert cfg.rename_poll == 10u64
+        assert cfg.rename_batch == 25u64
+        assert cfg.defer_max == 42u64
+        assert cfg.alert_cooldown == 60u64
+        assert cfg.log_max_bytes == 1024u64
+        assert cfg.log_file == "/data/memedl.log"
+        assert serve_token_matches(cfg, "test-server-token")
+        let shown = std.text.show(cfg)
+        assert !shown.contains("test-server-token")
+        assert !shown.contains("test-gateway-key")
+        assert shown.contains("<REDACTED>")
+    }
+}
+
+test "serve config invalid port and zero batch fall back to bounds" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Env.Test.set("MEMEDL_PORT", "not-a-port")
+        std.sys.Env.Test.set("MEMEDL_RENAME_BATCH", "0")
+        std.sys.Env.Test.set("MEMEDL_WEBP_TO", "gif")
+        let cfg = ServeConfig.from_env()
+        assert cfg.port == 8765u64
+        assert cfg.rename_batch == 1u64
+        assert cfg.webp_to == "png"
+    }
+}
+
+test "read secret file trims content and never exposes it in show" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("secret.txt", "  abc123-secret\n")?
+        let secret = read_secret_file("secret.txt")
+        let exposed: str = std.Redacted.expose(secret).to_owned()
+        assert exposed == "abc123-secret"
+        let missing = read_secret_file("missing.txt")
+        let missing_text: str = std.Redacted.expose(missing).to_owned()
+        assert missing_text == ""
+        let empty_path = read_secret_file("")
+        let empty_text: str = std.Redacted.expose(empty_path).to_owned()
+        assert empty_text == ""
+        let shown = std.text.show(secret)
+        assert !shown.contains("abc123-secret")
+    }
+}
+
+test "ntfy config defaults and hook token file loading" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.write_text("hook-token.txt", "hook-secret-value\n")?
+        let defaults = NtfyConfig.from_env()
+        assert defaults.base == "https://ntfy.example.invalid"
+        assert defaults.topic == ""
+        assert defaults.hook == "http://127.0.0.1:8765/hook"
+        assert defaults.since_file == "/state/since"
+        assert defaults.first_lookback == "10m"
+        std.sys.Env.Test.set("NT_MEMEDL_TOPIC", "memes-test")
+        std.sys.Env.Test.set("NT_MEMEDL_HOOK_TOKEN_FILE", "hook-token.txt")
+        std.sys.Env.Test.set("NT_MEMEDL_BASE", "https://ntfy.example.invalid/")
+        let cfg = NtfyConfig.from_env()
+        assert cfg.topic == "memes-test"
+        assert cfg.base == "https://ntfy.example.invalid"
+        assert ntfy_hook_token_matches(cfg, "hook-secret-value")
+        assert !ntfy_hook_token_matches(cfg, "wrong")
+        let shown = std.text.show(cfg)
+        assert !shown.contains("hook-secret-value")
+    }
+}
