@@ -6,3 +6,9 @@ cookies.txt
 memedl-seen.txt
 memedl.log
 .tmp/
+.blood/
+*.exe
+*.pdb
+build/
+target/
+memedl

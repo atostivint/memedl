@@ -1,0 +1,265 @@
+namespace memedl
+
+/// Typed configuration of the `serve` command, loaded from `MEMEDL_*` variables.
+/// Secret values live in `std.Redacted<str>` so `Show` never prints them in clear.
+@derive(std.Show)
+pub struct ServeConfig {
+    pub dir: str,
+    pub port: u64,
+    pub bind: str,
+    pub token: std.Redacted<str>,
+    pub cookies: str,
+    pub cookies_store: str,
+    pub cookies_no_auth: bool,
+    pub webp_to: str,
+    pub cors_origin: str,
+    pub xbb_url: str,
+    pub xbb_token_file: str,
+    pub xbb_token: std.Redacted<str>,
+    pub gateway: str,
+    pub gateway_api_key: std.Redacted<str>,
+    pub vl_model: str,
+    pub no_vision: bool,
+    pub unnameable_limit: u64,
+    pub rename_poll: u64,
+    pub rename_batch: u64,
+    pub defer_max: u64,
+    pub ntfy_url: str,
+    pub ntfy_topic: str,
+    pub ntfy_token_file: str,
+    pub ntfy_token: std.Redacted<str>,
+    pub alert_cooldown: u64,
+    pub log_max_bytes: u64,
+    pub log_file: str,
+}
+
+/// Typed configuration of the `ntfy` bridge command, loaded from `NT_MEMEDL_*` variables.
+@derive(std.Show)
+pub struct NtfyConfig {
+    pub base: str,
+    pub topic: str,
+    pub token_file: str,
+    pub publish_token_file: str,
+    pub hook: str,
+    pub hook_token_file: str,
+    pub since_file: str,
+    pub first_lookback: str,
+    pub token: std.Redacted<str>,
+    pub publish_token: std.Redacted<str>,
+    pub hook_token: std.Redacted<str>,
+}
+
+priv fn env_trimmed(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let t = v.trim().clone()
+            if t.is_empty() { .None } else { .Some(t) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match env_trimmed(name) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match env_trimmed(name) {
+        .Some(v) => {
+            let parsed: Option<u64> = try std.num.parse_u64(v)
+            match parsed {
+                .Some(n) => n,
+                .None => fallback,
+            }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn env_bool(name: str) -> bool needs { std.sys.Env } {
+    match env_trimmed(name) {
+        .Some(v) => {
+            let low = std.text.lower(v)
+            low == "1" || low == "true" || low == "on"
+        },
+        .None => false,
+    }
+}
+
+priv fn clamp_min(v: u64, lo: u64) -> u64 {
+    if v < lo { lo } else { v }
+}
+
+priv fn clamp_range(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn valid_port(v: u64, fallback: u64) -> u64 {
+    if v >= 1u64 && v <= 65535u64 { v } else { fallback }
+}
+
+priv fn strip_trailing_slashes(raw: str) -> str {
+    let end = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    raw[0u64..end].clone()
+}
+
+/// Reads a secret from a file and trims surrounding whitespace.
+/// Returns an empty redacted value when the path is empty or unreadable; the value is
+/// never logged by this module and `Show` renders it as `<REDACTED>`.
+pub fn read_secret_file(path: str) -> std.Redacted<str> needs { std.sys.Fs } {
+    let trimmed = path.trim().clone()
+    if trimmed.is_empty() {
+        return std.Redacted.new("")
+    }
+    let res: Option<str> = try std.sys.Fs.read_text(trimmed)
+    match res {
+        .Some(text) => std.Redacted.new(text.trim().clone()),
+        .None => std.Redacted.new(""),
+    }
+}
+
+/// Generates a 32-char lowercase hex token from 16 bytes of host randomness.
+/// Fail-closed: returns .None when the host random service fails twice
+/// (not expected from Random.Live or Random.Fixed); there is deliberately
+/// no predictable fallback credential.
+pub fn generate_token() -> Option<str> needs { std.sys.Random } {
+    let first: Option<Vec<u8>> = try std.sys.Random.bytes(16u64)
+    match first {
+        .Some(b) => .Some(std.enc.hex_str(b.view_of())),
+        .None => {
+            let second: Option<Vec<u8>> = try std.sys.Random.bytes(16u64)
+            match second {
+                .Some(b) => .Some(std.enc.hex_str(b.view_of())),
+                .None => .None,
+            }
+        },
+    }
+}
+
+priv fn default_dir() -> str needs { std.sys.Env } {
+    match std.sys.home_dir() {
+        .Some(home) => std.path.join(home, "memes"),
+        .None => "memes",
+    }
+}
+
+priv fn normalize_webp_to(raw: str) -> str {
+    let trimmed = raw.trim().clone()
+    let low = std.text.lower(trimmed)
+    if low == "jpg" || low.is_empty() {
+        low
+    } else {
+        "png"
+    }
+}
+
+/// MEMEDL_WEBP_TO distinguishes unset from explicitly set: absent defaults to
+/// png, while an explicitly set empty value stays empty (documented
+/// no-conversion mode in memedl.py). Other variables keep unset-or-empty.
+priv fn webp_to_from_env() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("MEMEDL_WEBP_TO") {
+        .Some(v) => normalize_webp_to(v),
+        .None => "png",
+    }
+}
+
+/// Constant-time check of a candidate against the redacted server token.
+priv fn serve_token_matches(cfg: ServeConfig, candidate: str) -> bool {
+    std.Redacted.eq_str(cfg.token, candidate)
+}
+
+/// Loads `ServeConfig` from `MEMEDL_*` environment variables.
+/// Empty or unparsable numeric values fall back to the documented defaults;
+/// `rename_poll`, `rename_batch`, `unnameable_limit` and `alert_cooldown`
+/// are clamped to their bounds. When `MEMEDL_TOKEN` is absent a non-empty
+/// random token is generated. Returns .None (fail-closed) when MEMEDL_TOKEN is
+/// absent and token generation fails; callers must refuse to start then.
+pub fn ServeConfig.from_env() -> Option<ServeConfig> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let dir = env_or("MEMEDL_DIR", default_dir())
+    let cookies = env_or("MEMEDL_COOKIES", "")
+    let cookies_store = match env_trimmed("MEMEDL_COOKIES_STORE") {
+        .Some(v) => v,
+        .None => cookies.clone(),
+    }
+    let token = match env_trimmed("MEMEDL_TOKEN") {
+        .Some(v) => std.Redacted.new(v),
+        .None => match generate_token() {
+            .Some(t) => std.Redacted.new(t),
+            .None => return .None,
+        },
+    }
+    let port = valid_port(env_u64("MEMEDL_PORT", 8765u64), 8765u64)
+    let xbb_token_file = env_or("MEMEDL_XBB_TOKEN_FILE", "")
+    let ntfy_token_file = env_or("MEMEDL_NTFY_TOKEN_FILE", "")
+    let xbb_token = read_secret_file(xbb_token_file.clone())
+    let ntfy_token = read_secret_file(ntfy_token_file.clone())
+    .Some(ServeConfig {
+        dir: dir,
+        port: port,
+        bind: env_or("MEMEDL_BIND", "127.0.0.1"),
+        token: token,
+        cookies: cookies,
+        cookies_store: cookies_store,
+        cookies_no_auth: env_bool("MEMEDL_COOKIES_NO_AUTH"),
+        webp_to: webp_to_from_env(),
+        cors_origin: env_or("MEMEDL_CORS_ORIGIN", ""),
+        xbb_url: strip_trailing_slashes(env_or("MEMEDL_XBB_URL", "")),
+        xbb_token_file: xbb_token_file,
+        xbb_token: xbb_token,
+        gateway: strip_trailing_slashes(env_or("MEMEDL_GATEWAY", "http://localhost:8100")),
+        gateway_api_key: std.Redacted.new(env_or("MEMEDL_GATEWAY_API_KEY", "")),
+        vl_model: env_or("MEMEDL_VL_MODEL", "Qwen2.5-VL-7B-Instruct-Q4_K_M"),
+        no_vision: env_bool("MEMEDL_NO_VISION"),
+        unnameable_limit: clamp_min(env_u64("MEMEDL_UNNAMEABLE_LIMIT", 3u64), 1u64),
+        rename_poll: clamp_min(env_u64("MEMEDL_RENAME_POLL", 60u64), 10u64),
+        rename_batch: clamp_range(env_u64("MEMEDL_RENAME_BATCH", 25u64), 1u64, 25u64),
+        defer_max: env_u64("MEMEDL_DEFER_MAX", 14400u64),
+        ntfy_url: strip_trailing_slashes(env_or("MEMEDL_NTFY_URL", "")),
+        ntfy_topic: env_or("MEMEDL_NTFY_TOPIC", ""),
+        ntfy_token_file: ntfy_token_file,
+        ntfy_token: ntfy_token,
+        alert_cooldown: clamp_min(env_u64("MEMEDL_ALERT_COOLDOWN", 1800u64), 60u64),
+        log_max_bytes: env_u64("MEMEDL_LOG_MAX_BYTES", 5242880u64),
+        log_file: env_or("MEMEDL_LOG_FILE", ""),
+    })
+}
+
+/// Constant-time check of a candidate against the redacted hook token of the bridge.
+priv fn ntfy_hook_token_matches(cfg: NtfyConfig, candidate: str) -> bool {
+    std.Redacted.eq_str(cfg.hook_token, candidate)
+}
+
+/// Loads `NtfyConfig` from `NT_MEMEDL_*` environment variables.
+pub fn NtfyConfig.from_env() -> NtfyConfig needs { std.sys.Env, std.sys.Fs } {
+    let token_file = env_or("NT_MEMEDL_TOKEN_FILE", "")
+    let publish_token_file = env_or("NT_MEMEDL_PUBLISH_TOKEN_FILE", "")
+    let hook_token_file = env_or("NT_MEMEDL_HOOK_TOKEN_FILE", "")
+    let token = read_secret_file(token_file.clone())
+    let publish_token = read_secret_file(publish_token_file.clone())
+    let hook_token = read_secret_file(hook_token_file.clone())
+    NtfyConfig {
+        base: strip_trailing_slashes(env_or("NT_MEMEDL_BASE", "https://ntfy.example.invalid")),
+        topic: env_or("NT_MEMEDL_TOPIC", ""),
+        token_file: token_file,
+        publish_token_file: publish_token_file,
+        hook: env_or("NT_MEMEDL_HOOK", "http://127.0.0.1:8765/hook"),
+        hook_token_file: hook_token_file,
+        since_file: env_or("NT_MEMEDL_SINCE_FILE", "/state/since"),
+        first_lookback: env_or("NT_MEMEDL_FIRST_LOOKBACK", "10m"),
+        token: token,
+        publish_token: publish_token,
+        hook_token: hook_token,
+    }
+}

@@ -1,0 +1,681 @@
+namespace memedl
+
+// ---------------------------------------------------------------------------
+// Small byte helpers. URLs and machine names are handled byte-wise; every
+// slice index below sits on an ASCII delimiter, hence on a char boundary.
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn authority_start(s: str) -> u64 {
+    let found: u64 = s.len()
+    let i: u64 = 0u64
+    while i + 2u64 < s.len() {
+        if s.byte(i) == ':' && s.byte(i + 1u64) == '/' && s.byte(i + 2u64) == '/' {
+            found = i + 3u64
+            i = s.len()
+        } else {
+            i += 1u64
+        }
+    }
+    found
+}
+
+priv fn host_range(s: str) -> (u64, u64) {
+    let start0 = authority_start(s)
+    let start = if start0 == s.len() { 0u64 } else { start0 }
+    let host_start: u64 = start
+    let i: u64 = start
+    let end: u64 = s.len()
+    let done: bool = false
+    while i < s.len() && !done {
+        let b = s.byte(i)
+        if b == '@' {
+            host_start = i + 1u64
+        } else if b == '/' || b == '?' || b == '#' || b == ':' {
+            end = i
+            done = true
+        }
+        i += 1u64
+    }
+    (host_start, end)
+}
+
+priv fn authority_end(s: str) -> u64 {
+    let start0 = authority_start(s)
+    let start = if start0 == s.len() { 0u64 } else { start0 }
+    let i: u64 = start
+    let end: u64 = s.len()
+    let done: bool = false
+    while i < s.len() && !done {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            done = true
+        }
+        i += 1u64
+    }
+    end
+}
+
+priv fn path_range(s: str) -> (u64, u64) {
+    let start = authority_end(s)
+    let i: u64 = start
+    let end: u64 = s.len()
+    let done: bool = false
+    while i < s.len() && !done {
+        let b = s.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            done = true
+        }
+        i += 1u64
+    }
+    (start, end)
+}
+
+priv fn host_ends_with(host: str, suffix: str) -> bool {
+    if host == suffix {
+        return true
+    }
+    let dotted = ".${suffix}"
+    host.ends_with(dotted)
+}
+
+/// Lowercased host of `url` (no port, no userinfo, no trailing dot).
+/// Hostname extraction is strict: query and path are never consulted.
+priv fn url_host(url: str) -> str {
+    let raw = url.trim().clone()
+    let (a, b) = host_range(raw)
+    let end: u64 = b
+    while end > a && raw.byte(end - 1u64) == '.' {
+        end -= 1u64
+    }
+    std.text.lower(raw[a..end].clone())
+}
+
+priv fn canonical_host(host: str) -> str {
+    if host == "twitter.com" || host == "www.twitter.com" || host == "mobile.twitter.com" || host == "www.x.com" {
+        "x.com"
+    } else {
+        host.clone()
+    }
+}
+
+priv fn is_tracking_param(name_low: str) -> bool {
+    if name_low.starts_with("utm_") {
+        return true
+    }
+    let banned: Vec<str> = ["igsh", "igshid", "s", "t", "ref", "fbclid", "si", "feature"]
+    banned.contains(name_low)
+}
+
+/// Canonical form of a URL or bare host/path string: fragment dropped,
+/// scheme and host lowercased, twitter hosts unified to `x.com`, tracking
+/// parameters dropped, remaining parameters sorted, superfluous trailing
+/// `/` on the path dropped. Identifying parameters (`v`, `id`, ...) are kept,
+/// so distinct videos or posts stay distinct.
+priv fn canonical_url(url: str) -> str {
+    let raw = url.trim().clone()
+    let no_frag: u64 = raw.len()
+    let i: u64 = 0u64
+    let frag_done: bool = false
+    while i < raw.len() && !frag_done {
+        if raw.byte(i) == '#' {
+            no_frag = i
+            frag_done = true
+        }
+        i += 1u64
+    }
+    let view = raw[0u64..no_frag].clone()
+    let scheme = if authority_start(view) == view.len() {
+        ""
+    } else {
+        std.text.lower(view[0u64..authority_start(view) - 3u64].clone())
+    }
+    let (host_a, host_b) = host_range(view)
+    let host_end: u64 = host_b
+    while host_end > host_a && view.byte(host_end - 1u64) == '.' {
+        host_end -= 1u64
+    }
+    let host = canonical_host(std.text.lower(view[host_a..host_end].clone()))
+    let port: str = ""
+    if host_b < view.len() && view.byte(host_b) == ':' {
+        let port_end: u64 = host_b + 1u64
+        while port_end < view.len() && view.byte(port_end) != '/' && view.byte(port_end) != '?' {
+            port_end += 1u64
+        }
+        port = view[host_b + 1u64..port_end].clone()
+    }
+    let keep_port = !(port == "80" && scheme == "http") && !(port == "443" && scheme == "https")
+    let (path_a, path_b0) = path_range(view)
+    let path_end: u64 = path_b0
+    while path_end > path_a + 1u64 && view.byte(path_end - 1u64) == '/' {
+        path_end -= 1u64
+    }
+    let path = view[path_a..path_end].clone()
+    let kept: Vec<str> = []
+    if path_b0 < view.len() && view.byte(path_b0) == '?' {
+        let query = view[path_b0 + 1u64..view.len()].clone()
+        if !query.is_empty() {
+            for seg in query.split("&") {
+                if !seg.is_empty() {
+                    let eq_at: Option<u64> = try seg.find("=")
+                    let name_end = match eq_at {
+                        .Some(at) => at,
+                        .None => seg.len(),
+                    }
+                    let name_low = std.text.lower(seg[0u64..name_end].clone())
+                    if !is_tracking_param(name_low) {
+                        kept.push(seg.clone())
+                    }
+                }
+            }
+        }
+    }
+    kept.sort()
+    let out: str = ""
+    if !scheme.is_empty() {
+        out.push("${scheme}://")
+    }
+    out.push(host)
+    if keep_port && !port.is_empty() {
+        out.push(":${port}")
+    }
+    out.push(path)
+    if !kept.is_empty() {
+        out.push("?${std.text.join(kept, "&")}")
+    }
+    out
+}
+
+/// True for X / Twitter hosts, strictly on the hostname.
+priv fn is_x(url: str) -> bool {
+    let hosts: Vec<str> = ["x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"]
+    hosts.contains(url_host(url))
+}
+
+/// True for instagram.com or any subdomain of it, strictly on the hostname:
+/// an `instagram.com` mention in query or path never counts.
+priv fn is_instagram(url: str) -> bool {
+    host_ends_with(url_host(url), "instagram.com")
+}
+
+/// True for direct media files: TikTok/Instagram CDN hosts always qualify,
+/// other hosts qualify only outside social hosts when the last path segment
+/// carries a media extension (mirrors the Python `is_direct_media`).
+priv fn is_direct_media(url: str) -> bool {
+    let host = url_host(url)
+    let direct: Vec<str> = ["tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "byteimg.com", "byteimgcdn.com", "pstatp.com", "cdninstagram.com", "fbcdn.net"]
+    for h in direct {
+        if host_ends_with(host, h) {
+            return true
+        }
+    }
+    let social_suffixes: Vec<str> = ["reddit.com", "instagram.com", "tiktok.com"]
+    for h in social_suffixes {
+        if host_ends_with(host, h) {
+            return false
+        }
+    }
+    if is_x(url) {
+        return false
+    }
+    let raw = url.trim().clone()
+    let (path_a, path_b) = path_range(raw)
+    let tail_start: u64 = path_a
+    let i: u64 = path_a
+    while i < path_b {
+        if raw.byte(i) == '/' {
+            tail_start = i + 1u64
+        }
+        i += 1u64
+    }
+    let tail = std.text.lower(raw[tail_start..path_b].clone())
+    let dot: Option<u64> = try std.text.rfind(tail.clone(), ".")
+    match dot {
+        .Some(at) => {
+            let ext = tail[at + 1u64..tail.len()].clone()
+            let exts: Vec<str> = ["jpg", "jpeg", "png", "gif", "webp", "image", "mp4", "webm"]
+            exts.contains(ext)
+        },
+        .None => false,
+    }
+}
+
+/// Shortcode of an Instagram/TikTok-style URL (`/p/CODE`, `/reel/CODE`, ...),
+/// otherwise the sanitized last path segment, truncated to 40 chars.
+priv fn slug(url: str) -> str {
+    let raw = url.trim().clone()
+    let markers: Vec<str> = ["/p/", "/reel/", "/reels/", "/tv/"]
+    for marker in markers {
+        let at: Option<u64> = try std.text.find_from(raw, marker, 0u64)
+        match at {
+            .Some(start0) => {
+                let start = start0 + marker.len()
+                let end: u64 = start
+                let scan_done: bool = false
+                while end < raw.len() && !scan_done {
+                    let b = raw.byte(end)
+                    if is_ascii_alnum(b) || b == '_' || b == '-' {
+                        end += 1u64
+                    } else {
+                        scan_done = true
+                    }
+                }
+                if end > start {
+                    return raw[start..end].clone()
+                }
+            },
+            .None => {},
+        }
+    }
+    let (path_a, path_b0) = path_range(raw)
+    let path_end: u64 = path_b0
+    while path_end > path_a && raw.byte(path_end - 1u64) == '/' {
+        path_end -= 1u64
+    }
+    let tail_start: u64 = path_a
+    let i: u64 = path_a
+    while i < path_end {
+        if raw.byte(i) == '/' {
+            tail_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if tail_start >= path_end {
+        return "item"
+    }
+    let out: str = ""
+    let j: u64 = tail_start
+    while j < path_end {
+        let b = raw.byte(j)
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-' {
+            out.push_byte(b)
+        } else {
+            out.push("_")
+        }
+        j += 1u64
+    }
+    if out.len() > 40u64 {
+        return out[0u64..40u64].clone()
+    }
+    if out.is_empty() {
+        "item"
+    } else {
+        out
+    }
+}
+
+priv fn is_stop_word(word: str) -> bool {
+    let stops: Vec<str> = ["the", "a", "an", "and", "of", "to", "in", "is", "it", "you", "your", "that", "this", "le", "la", "les", "un", "une", "des", "de", "du", "et", "au", "aux", "ce", "cette", "je", "tu", "il", "elle", "on", "nous", "vous", "ils", "est", "sont", "pas", "que", "qui", "pour", "avec", "dans", "sur", "mon", "ma", "mes", "l", "d", "j", "n", "s", "t", "m", "c", "y", "qu", "i", "my", "me", "we", "he", "she", "they", "was", "are", "be", "have", "has", "not", "there", "their"]
+    stops.contains(word)
+}
+
+priv fn accent_base(cp: u32) -> u8 {
+    if cp < 128u32 {
+        return 0u8
+    }
+    if (cp >= 192u32 && cp <= 197u32) || (cp >= 224u32 && cp <= 229u32) || (cp >= 256u32 && cp <= 261u32) {
+        return 'a'
+    }
+    if cp == 199u32 || cp == 231u32 || (cp >= 262u32 && cp <= 269u32) {
+        return 'c'
+    }
+    if (cp >= 200u32 && cp <= 203u32) || (cp >= 232u32 && cp <= 235u32) || (cp >= 274u32 && cp <= 283u32) {
+        return 'e'
+    }
+    if (cp >= 204u32 && cp <= 207u32) || (cp >= 236u32 && cp <= 239u32) || (cp >= 296u32 && cp <= 304u32) {
+        return 'i'
+    }
+    if cp == 209u32 || cp == 241u32 || (cp >= 323u32 && cp <= 328u32) {
+        return 'n'
+    }
+    if (cp >= 210u32 && cp <= 214u32) || (cp >= 242u32 && cp <= 246u32) || cp == 216u32 || cp == 248u32 || (cp >= 332u32 && cp <= 337u32) {
+        return 'o'
+    }
+    if cp == 220u32 || (cp >= 249u32 && cp <= 252u32) || (cp >= 362u32 && cp <= 367u32) {
+        return 'u'
+    }
+    if cp == 221u32 || cp == 253u32 || cp == 255u32 || (cp >= 368u32 && cp <= 371u32) {
+        return 'y'
+    }
+    if cp == 270u32 || cp == 271u32 || cp == 272u32 || cp == 273u32 {
+        return 'd'
+    }
+    if (cp >= 284u32 && cp <= 291u32) {
+        return 'g'
+    }
+    if cp == 292u32 || cp == 293u32 {
+        return 'h'
+    }
+    if cp == 308u32 || cp == 309u32 {
+        return 'j'
+    }
+    if cp == 310u32 || cp == 311u32 {
+        return 'k'
+    }
+    if (cp >= 313u32 && cp <= 322u32) {
+        return 'l'
+    }
+    if (cp >= 340u32 && cp <= 347u32) {
+        return 'r'
+    }
+    if (cp >= 348u32 && cp <= 353u32) {
+        return 's'
+    }
+    if (cp >= 354u32 && cp <= 361u32) {
+        return 't'
+    }
+    if (cp >= 372u32 && cp <= 375u32) {
+        return 'z'
+    }
+    0u8
+}
+
+/// Slugifies free text like the Python `slugify`: accents stripped to base
+/// ASCII letters, lowercased, words longer than one char, leading stop words
+/// removed, at most `max_words` words and `max_chars` joined characters.
+priv fn slugify(raw: str, max_words: u64 = 7, max_chars: u64 = 60) -> str {
+    let norm: Vec<u8> = []
+    for cp in raw.chars() {
+        if cp < 128u32 {
+            let b = cp.to_u8()
+            if b >= 'A' && b <= 'Z' {
+                norm.push(b + 32u8)
+            } else {
+                norm.push(b)
+            }
+        } else {
+            let base = accent_base(cp)
+            if base != 0u8 {
+                norm.push(base)
+            }
+        }
+    }
+    let words: Vec<str> = []
+    let current: str = ""
+    let stripping: bool = true
+    let i: u64 = 0u64
+    while i <= norm.len() {
+        let flushed: bool = i == norm.len()
+        let b: u8 = if flushed { 0u8 } else { norm[i] }
+        let sep: bool = flushed || !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9'))
+        if sep {
+            if current.len() > 1u64 {
+                if stripping && is_stop_word(current) {
+                } else {
+                    stripping = false
+                    words.push(current.clone())
+                }
+            }
+            current = ""
+        } else if b < 128u8 {
+            current.push_byte(b)
+        }
+        i += 1u64
+    }
+    let chosen: Vec<str> = []
+    let joined_len: u64 = 0u64
+    for w in words {
+        if chosen.len() >= max_words {
+            break
+        }
+        let extra = if chosen.is_empty() { w.len() } else { w.len() + 1u64 }
+        if joined_len + extra > max_chars {
+            break
+        }
+        joined_len += extra
+        chosen.push(w.clone())
+    }
+    std.text.join(chosen, "-")
+}
+
+priv fn all_digits(s: str, a: u64, b: u64) -> bool {
+    let ok: bool = b > a
+    let i: u64 = a
+    while i < b {
+        if !is_ascii_digit(s.byte(i)) {
+            ok = false
+        }
+        i += 1u64
+    }
+    ok
+}
+
+priv fn machine_matches(s: str) -> bool {
+    let len = s.len()
+    if len >= 16u64 && all_digits(s, 0u64, 8u64) && s.byte(8u64) == '-' && all_digits(s, 9u64, 15u64) && s.byte(15u64) == '-' {
+        return true
+    }
+    let exts: Vec<str> = [".jpg", ".jpeg", ".png", ".webp"]
+    for ext in exts {
+        if s.ends_with(ext) && len > ext.len() {
+            let stem_end = len - ext.len()
+            if stem_end >= 11u64 && stem_end <= 20u64 {
+                let ok: bool = true
+                let i: u64 = 0u64
+                while i < stem_end {
+                    let b = s.byte(i)
+                    if !(is_ascii_alnum(b) || b == '_') {
+                        ok = false
+                    }
+                    i += 1u64
+                }
+                if ok {
+                    return true
+                }
+            }
+        }
+    }
+    let fb_exts: Vec<str> = [".jpg", ".jpeg", ".png"]
+    for ext in fb_exts {
+        if s.ends_with(ext) && len > ext.len() + 4u64 {
+            let i: u64 = 0u64
+            while i < len && is_ascii_digit(s.byte(i)) {
+                i += 1u64
+            }
+            if i >= 6u64 && i < len && s.byte(i) == '_' {
+                let j: u64 = i + 1u64
+                let digits_start = j
+                while j < len && is_ascii_digit(s.byte(j)) {
+                    j += 1u64
+                }
+                if j > digits_start && j < len && s.byte(j) == '_' {
+                    let k: u64 = j + 1u64
+                    let digits2_start = k
+                    while k < len && is_ascii_digit(s.byte(k)) {
+                        k += 1u64
+                    }
+                    if k > digits2_start && k + 2u64 <= len && s.byte(k) == '_' && s.byte(k + 1u64) == 'n' && s[k..len].clone() == ext {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    if s.starts_with("image.") || s.starts_with("unnamed.") || s.starts_with("screenshot.") {
+        return true
+    }
+    if s.starts_with("img_") {
+        let i: u64 = 4u64
+        let digits_start = i
+        while i < len && is_ascii_digit(s.byte(i)) {
+            i += 1u64
+        }
+        if i > digits_start && i < len && s.byte(i) == '.' {
+            return true
+        }
+    }
+    false
+}
+
+/// True for names produced by ingestion pipelines (the four Python patterns):
+/// memedl timestamps, 11-20 char tokens, Facebook numeric names, generic names.
+priv fn is_machine_name(name: str) -> bool {
+    if machine_matches(name) {
+        return true
+    }
+    machine_matches(std.text.lower(name))
+}
+
+// ---------------------------------------------------------------------------
+// Europe/Paris time. Two injectable paths: a `time.TimeZone` built from TZif
+// bytes (`paris_zone_from_tzif`, or `paris_zone_system` in production) and the
+// pure POSIX rule CET-1CEST,M3.5.0,M10.5.0/3 (`paris_*_posix`), which is also
+// the deterministic fallback used by tests.
+// ---------------------------------------------------------------------------
+
+priv fn last_sunday_epoch(year: i32, month: u64) -> i64 {
+    let month_t: Option<std.time.Date> = try std.time.date(year, std.time.Month(month.to_u8()), std.time.Day(31u8))
+    match month_t {
+        .Some(d31) => {
+            let days = std.time.days_from_civil(d31)
+            let w = ((days % 7i64) + 11i64) % 7i64
+            (days - w) * 86400i64 + 3600i64
+        },
+        .None => 0i64,
+    }
+}
+
+/// UTC offset in seconds for Europe/Paris at `epoch_secs`, under the POSIX
+/// rule `CET-1CEST,M3.5.0,M10.5.0/3` (DST from last Sunday of March 01:00 UTC
+/// to last Sunday of October 01:00 UTC).
+priv fn paris_offset_secs_at(epoch_secs: i64) -> i32 {
+    let ts = std.time.Timestamp { ns: epoch_secs * 1000000000i64 }
+    let year = std.time.utc(ts).date.year
+    let start = last_sunday_epoch(year, 3u64)
+    let end = last_sunday_epoch(year, 10u64)
+    if epoch_secs >= start && epoch_secs < end {
+        7200
+    } else {
+        3600
+    }
+}
+
+priv fn hhmm_of(dt: std.time.DateTime) -> str {
+    let t = std.time.format_time(dt.time)
+    let h: view str = t[0u64..2u64]
+    let m: view str = t[3u64..5u64]
+    "${h}-${m}"
+}
+
+priv fn paris_dt_posix(epoch_secs: i64) -> std.time.DateTime {
+    let ts = std.time.Timestamp { ns: epoch_secs * 1000000000i64 }
+    std.time.at_offset(ts, paris_offset_secs_at(epoch_secs).to_i64())
+}
+
+/// Paris calendar day (`YYYY-MM-DD`) for an epoch under the POSIX rule.
+priv fn paris_day_posix(epoch_secs: i64) -> str {
+    std.time.format_date(paris_dt_posix(epoch_secs).date)
+}
+
+/// Paris `HH-MM` for an epoch under the POSIX rule.
+priv fn paris_hhmm_posix(epoch_secs: i64) -> str {
+    hhmm_of(paris_dt_posix(epoch_secs))
+}
+
+/// Builds the Europe/Paris zone from TZif bytes (injectable for tests).
+pub fn paris_zone_from_tzif(bytes: [u8]) -> time.TimeZone fails { time.TzError } {
+    time.TimeZone.parse(bytes)?
+}
+
+/// Loads the system Europe/Paris zone via pkg/time.
+/// Documented fallback: UTC when the system zoneinfo database is missing
+/// (minimal Windows installs), so callers always get a usable zone.
+pub fn paris_zone_system() -> time.TimeZone needs { std.sys.Fs } {
+    let loaded: Option<time.TimeZone> = try time.load_system("Europe/Paris")
+    match loaded {
+        .Some(z) => z,
+        .None => time.TimeZone.utc(),
+    }
+}
+
+priv fn paris_ts(epoch_secs: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: epoch_secs * 1000000000i64 }
+}
+
+/// Paris calendar day for an epoch in an explicitly supplied zone.
+priv fn paris_day_in_zone(tz: time.TimeZone, epoch_secs: i64) -> str {
+    std.time.format_date(tz.date_time_at(paris_ts(epoch_secs)).date)
+}
+
+/// Paris `HH-MM` for an epoch in an explicitly supplied zone.
+priv fn paris_hhmm_in_zone(tz: time.TimeZone, epoch_secs: i64) -> str {
+    hhmm_of(tz.date_time_at(paris_ts(epoch_secs)))
+}
+
+/// Paris calendar day for an epoch, using the system zone (UTC fallback).
+pub fn paris_day_from_epoch(epoch_secs: i64) -> str needs { std.sys.Fs } {
+    paris_day_in_zone(paris_zone_system(), epoch_secs)
+}
+
+/// Paris `HH-MM` for an epoch, using the system zone (UTC fallback).
+pub fn paris_hhmm_from_epoch(epoch_secs: i64) -> str needs { std.sys.Fs } {
+    paris_hhmm_in_zone(paris_zone_system(), epoch_secs)
+}
+
+priv fn parse_digits(s: str, a: u64, b: u64) -> Option<u64> {
+    let part: str = s[a..b].clone()
+    let parsed: Option<u64> = try std.num.parse_u64(part)
+    parsed
+}
+
+priv fn machine_prefix_epoch(name: str) -> Option<i64> {
+    if name.len() < 16u64 {
+        return .None
+    }
+    if !(all_digits(name, 0u64, 8u64) && name.byte(8u64) == '-' && all_digits(name, 9u64, 15u64) && name.byte(15u64) == '-') {
+        return .None
+    }
+    let year: Option<u64> = parse_digits(name, 0u64, 4u64)
+    let month: Option<u64> = parse_digits(name, 4u64, 6u64)
+    let day: Option<u64> = parse_digits(name, 6u64, 8u64)
+    let hour: Option<u64> = parse_digits(name, 9u64, 11u64)
+    let minute: Option<u64> = parse_digits(name, 11u64, 13u64)
+    let second: Option<u64> = parse_digits(name, 13u64, 15u64)
+    let .Some(y) = year else { return .None }
+    let .Some(mo) = month else { return .None }
+    let .Some(d) = day else { return .None }
+    let .Some(h) = hour else { return .None }
+    let .Some(mi) = minute else { return .None }
+    let .Some(se) = second else { return .None }
+    if mo < 1u64 || mo > 12u64 || d < 1u64 || d > 31u64 || h > 23u64 || mi > 59u64 || se > 59u64 {
+        return .None
+    }
+    let date: Option<std.time.Date> = try std.time.date(y.to_i32(), std.time.Month(mo.to_u8()), std.time.Day(d.to_u8()))
+    match date {
+        .Some(civil) => .Some(std.time.days_from_civil(civil) * 86400i64 + h.to_i64() * 3600i64 + mi.to_i64() * 60i64 + se.to_i64()),
+        .None => .None,
+    }
+}
+
+/// Paris `HH-MM` from a machine-name UTC prefix (`YYYYMMDD-HHMMSS-...`),
+/// falling back to `fallback_epoch` when the name carries no valid prefix.
+pub fn time_part_in_zone(tz: time.TimeZone, name: str, fallback_epoch: i64) -> str {
+    match machine_prefix_epoch(name) {
+        .Some(epoch) => paris_hhmm_in_zone(tz, epoch),
+        .None => paris_hhmm_in_zone(tz, fallback_epoch),
+    }
+}
+
+/// `time_part` under the pure POSIX Paris rule (deterministic tests).
+priv fn time_part_posix(name: str, fallback_epoch: i64) -> str {
+    match machine_prefix_epoch(name) {
+        .Some(epoch) => paris_hhmm_posix(epoch),
+        .None => paris_hhmm_posix(fallback_epoch),
+    }
+}
+
+/// `time_part(name, fallback_epoch)`: Paris `HH-MM` from the machine-name
+/// prefix when present, otherwise from the fallback epoch, using the system
+/// zone (UTC fallback when zoneinfo is missing).
+pub fn time_part(name: str, fallback_epoch: i64) -> str needs { std.sys.Fs } {
+    time_part_in_zone(paris_zone_system(), name, fallback_epoch)
+}

@@ -1,0 +1,63 @@
+namespace memedl
+
+priv const HELP_TEXT: str = "memedl - download memes from a URL (Blood rewrite, work in progress)\n\nUsage:\n  memedl          start the serve stub (same as: memedl serve)\n  memedl serve    serve stub (HTTP server not integrated yet)\n  memedl ntfy     ntfy bridge stub (not integrated yet)\n  memedl --help   show this help\n"
+
+priv fn write_text(s: str) needs { std.sys.Stdio } {
+    let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(s))
+    let _ = written
+}
+
+priv fn serve_stub() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    match ServeConfig.from_env() {
+        .Some(cfg) => {
+            write_text("memedl serve: stub (Blood socle, server not integrated yet) bind ${cfg.bind}:${cfg.port} dir ${cfg.dir}\n")
+            0u8
+        },
+        .None => {
+            write_text("memedl serve: fatal: token generation failed (random unavailable), refusing to start\n")
+            2u8
+        },
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    let cmd: str = if args.is_empty() { "" } else { args[0].clone() }
+    match cmd {
+        "" => {
+            serve_stub()
+        },
+        "serve" => {
+            serve_stub()
+        },
+        "ntfy" => {
+            let cfg = NtfyConfig.from_env()
+            write_text("memedl ntfy: stub (Blood socle, ntfy bridge not integrated yet) topic ${cfg.topic} hook ${cfg.hook}\n")
+            0u8
+        },
+        "--help" => {
+            write_text(HELP_TEXT)
+            0u8
+        },
+        "-h" => {
+            write_text(HELP_TEXT)
+            0u8
+        },
+        "help" => {
+            write_text(HELP_TEXT)
+            0u8
+        },
+        _ => {
+            write_text("memedl: unknown command '${cmd}'\n${HELP_TEXT}")
+            2u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    let code: u8 = 0u8
+    provide { std.sys.Host } {
+        code = run()
+    }
+    code
+}
